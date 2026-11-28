@@ -23,9 +23,9 @@
 
 <p align="center">
   <a href="docs/GUIDE.md"><b>📘 Beginner guide</b></a> ·
-  <a href="#quick-install-arch--cachyos"><b>⚡ Quick install</b></a> ·
+  <a href="#which-install-should-i-pick"><b>⚡ Install</b></a> ·
   <a href="#what-you-get"><b>✨ Features</b></a> ·
-  <a href="docs/GUIDE.md#8-troubleshooting"><b>🛠 Troubleshooting</b></a>
+  <a href="#troubleshooting"><b>🛠 Troubleshooting</b></a>
 </p>
 
 > [!NOTE]
@@ -37,27 +37,73 @@
 > - **One-command updates**: `logitech update` pulls, merges the original project, rebuilds and reinstalls.
 > - A fixed Arch package and a step-by-step [beginner guide](docs/GUIDE.md).
 
-## Quick install (Arch / CachyOS)
+OpenGHub talks to Logitech peripherals directly over **HID++ 2.0** through `hidraw`, the way G HUB does on Windows — so the things the device itself supports work exactly as they do there, and the things G HUB does in software are done here in userspace. Built with Tauri 2, Svelte 5 and Rust.
+
+## Which install should I pick?
+
+| Your system | Best choice | Gets this copy's fixes? | How you update |
+| --- | --- | --- | --- |
+| Arch, CachyOS, Manjaro, EndeavourOS | [Build this copy with `logitech update`](#arch-option-a-this-copy-built-from-source) | Yes | `logitech update` |
+| Arch, CachyOS, Manjaro, EndeavourOS | [Official `openghub-bin` package](#arch-option-b-the-official-release-openghub-bin) | No | `git pull`, then `makepkg -si` |
+| Debian, Ubuntu, Mint, Pop!_OS | [Official `.deb`](#debian-ubuntu-mint-pop_os) | No | Install the newer `.deb` |
+| Debian, Ubuntu, Mint, Pop!_OS | [Build this copy from source](#build-this-copy-from-source-debian-ubuntu-fedora) | Yes | `git pull`, rebuild |
+| Fedora, RHEL | [Official `.rpm`](#fedora-rhel) | No | Install the newer `.rpm` |
+| Fedora | [Build this copy from source](#build-this-copy-from-source-debian-ubuntu-fedora) | Yes | `git pull`, rebuild |
+| openSUSE | [Official `.rpm` (untested)](#opensuse), or Flatpak / AppImage | No | Install the newer file |
+| Any other distribution | [Flatpak](#flatpak-any-distribution) or [AppImage](#appimage-any-distribution) | No | Download the newer file |
+
+"This copy's fixes" means the Bluetooth and device-picture changes listed above. The official packages come from the [original project's latest release](https://github.com/Slyvan25/OpenGHub/releases/latest) (v0.1.4 at the time of writing).
+
+After any install, do the [one-time device access setup](#one-time-setup-device-access): on most installs that is only "unplug and replug your device".
+
+## Arch, CachyOS, Manjaro, EndeavourOS
+
+### Arch option A: this copy, built from source
+
+This is the recommended way. It builds a real pacman package called `openghub-local`, so pacman can remove it cleanly.
+
+**Install**
 
 ```sh
 sudo pacman -S --needed git base-devel rust nodejs npm      # build tools, one time
 git clone https://github.com/helyx7/Logitech-G-Hub-linux-.git ~/work/Logitech-G-Hub-linux-
+mkdir -p ~/.local/bin
 ln -sf ~/work/Logitech-G-Hub-linux-/scripts/logitech ~/.local/bin/logitech
-logitech update      # builds from this repo and installs it (asks for your password)
+logitech update    # builds and installs (asks for your password)
 ```
 
-Then unplug and replug your device (or its receiver), and search **logitech** in your app launcher or type `logitech`. Later, `logitech update` is all you need to stay current. The full walkthrough is in the [beginner guide](docs/GUIDE.md).
+The first build takes a few minutes. Then unplug and replug your device (or its receiver). Open the app: search **logitech** in your app launcher, or type `logitech`.
+
+If you use `rustup` instead of the `rust` package, that works too: the script only needs `cargo`.
+
+**Update**
+
+```sh
+logitech update
+```
+
+It pulls the newest version of this repository, rebuilds only what changed, and reinstalls. If nothing changed, it says so and stops. Restart OpenGHub after an update.
+
+> [!TIP]
+> **One command for everyone.** If you own the repository, `logitech update` also merges the original project and pushes the result to GitHub. If you cloned someone else's copy, it sees you have no push access and just follows that copy, which already contains the original project's work. `logitech update --help` lists all options.
+
+`logitech update` stops, changing nothing, when you have uncommitted edits in the repository. `git status` shows them.
+
+**Uninstall**
+
+```sh
+sudo pacman -R openghub-local     # removes the app and its udev rule
+rm -f ~/.local/bin/logitech       # removes the terminal shortcut
+```
+
+Optional, for the LIGHTSYNC screen sampler and audio visualizer:
+
+```sh
+sudo pacman -S --needed gstreamer gst-plugin-pipewire libpulse
+```
 
 <details>
-<summary>Unmodified official release instead</summary>
-
-`cd packaging/arch && makepkg -si` installs `openghub-bin` from the original v0.1.4 release, without this copy's fixes.
-
-The `PKGBUILD` attached to the v0.1.4 release fails in `package()`: it copies the udev rule onto itself, and `install` refuses that ("are the same file"). It also skips the checksum. The copy in `packaging/arch/` fixes both, and adds launcher keywords so searching "logitech" finds the app. The `openghub-bin` AUR package the table below mentions is not published yet.
-</details>
-
-<details>
-<summary>Pulling updates from the original project</summary>
+<summary>Owner only: pulling updates from the original project by hand</summary>
 
 ```sh
 git remote add upstream https://github.com/Slyvan25/OpenGHub.git   # once
@@ -65,23 +111,315 @@ git pull upstream master && git push origin master
 ```
 </details>
 
-OpenGHub talks to Logitech peripherals directly over **HID++ 2.0** through `hidraw`, the way G HUB does on Windows — so the things the device itself supports work exactly as they do there, and the things G HUB does in software are done here in userspace. Built with Tauri 2, Svelte 5 and Rust.
+### Arch option B: the official release (`openghub-bin`)
 
-## Install
+This installs the unmodified original v0.1.4 release, without this copy's fixes.
 
-Grab the package for your distribution from the [latest release](https://github.com/Slyvan25/OpenGHub/releases/latest).
+**Install**
 
-| Distribution | Package | Install |
-| --- | --- | --- |
-| Debian, Ubuntu, Mint, Pop!_OS | `OpenGHub_x.y.z_amd64.deb` | `sudo apt install ./OpenGHub_*_amd64.deb` |
-| Fedora, openSUSE, RHEL | `OpenGHub-x.y.z-1.x86_64.rpm` | `sudo dnf install ./OpenGHub-*.rpm` |
-| Arch, Manjaro, EndeavourOS, CachyOS | [`packaging/arch/`](packaging/arch) | `makepkg -si` in that folder (see [Quick install](#quick-install-arch--cachyos); not on the AUR yet) |
-| Flatpak (any distribution) | `OpenGHub_x.y.z.flatpak` | `flatpak install --user OpenGHub_*.flatpak` |
-| Anything else | `OpenGHub_x.y.z_amd64.AppImage` | `chmod +x OpenGHub_*.AppImage && ./OpenGHub_*.AppImage` |
+```sh
+sudo pacman -S --needed git base-devel
+git clone https://github.com/helyx7/Logitech-G-Hub-linux-.git ~/work/Logitech-G-Hub-linux-
+cd ~/work/Logitech-G-Hub-linux-/packaging/arch
+makepkg -si
+```
 
-The .deb and .rpm install the udev rule that lets you talk to the devices. The Flatpak, the AppImage and a build from source offer to install it the first time you start the app — your desktop asks for your password once, nothing else to configure. Details in [docs/permissions.md](docs/permissions.md).
+**Update.** You only get a new version when the `PKGBUILD` in this repository is updated:
 
-Optional, for the LIGHTSYNC software effects: `gstreamer1.0-tools` + `gstreamer1.0-pipewire` (screen sampler) and `pulseaudio-utils` (audio visualizer).
+```sh
+cd ~/work/Logitech-G-Hub-linux- && git pull
+cd packaging/arch && makepkg -si
+```
+
+**Uninstall**
+
+```sh
+sudo pacman -R openghub-bin
+```
+
+Options A and B replace each other. When you switch, pacman asks to remove the other one: answer **y**.
+
+<details>
+<summary>Why not the PKGBUILD from the release page or the AUR?</summary>
+
+The `PKGBUILD` attached to the v0.1.4 release fails in `package()`: it copies the udev rule onto itself, and `install` refuses that ("are the same file"). It also skips the checksum. The copy in `packaging/arch/` fixes both, and adds launcher keywords so searching "logitech" finds the app. The `openghub-bin` AUR package is not published yet.
+</details>
+
+## Debian, Ubuntu, Mint, Pop!_OS
+
+The release packages are built on Ubuntu 22.04. They need glibc 2.35 or newer (Ubuntu 22.04+, Debian 12+, Mint 21+, Pop!_OS 22.04+).
+
+**Install.** Download `OpenGHub_x.y.z_amd64.deb` from the [latest release](https://github.com/Slyvan25/OpenGHub/releases/latest). Then, in the folder where you saved it:
+
+```sh
+sudo apt install ./OpenGHub_*_amd64.deb
+```
+
+The package installs the udev rule and reloads udev for you. Unplug and replug your device, then start **OpenGHub** from your app launcher.
+
+**Update.** Download the newer `.deb` and run the same `sudo apt install ./OpenGHub_*_amd64.deb`. Keep only one `.deb` in that folder, so the `*` matches one file.
+
+**Uninstall**
+
+```sh
+sudo apt remove open-g-hub
+```
+
+(`open-g-hub` is the real package name inside the `.deb`.)
+
+Optional, for the LIGHTSYNC screen sampler and audio visualizer (the `.deb` recommends these, so apt usually adds them):
+
+```sh
+sudo apt install gstreamer1.0-tools gstreamer1.0-pipewire pulseaudio-utils
+```
+
+## Fedora, RHEL
+
+**Install.** Download `OpenGHub-x.y.z-1.x86_64.rpm` from the [latest release](https://github.com/Slyvan25/OpenGHub/releases/latest). Then, in the folder where you saved it:
+
+```sh
+sudo dnf install ./OpenGHub-*.rpm
+```
+
+The package installs the udev rule and reloads udev for you. Unplug and replug your device, then start **OpenGHub** from your app launcher.
+
+**Update.** Download the newer `.rpm` and run the same `sudo dnf install ./OpenGHub-*.rpm`. Keep only one `.rpm` in that folder.
+
+**Uninstall**
+
+```sh
+sudo dnf remove open-g-hub
+```
+
+The `.rpm` needs WebKitGTK 4.1 (`webkit2gtk4.1`). RHEL has not been tested here. If dnf cannot find that package, use the [Flatpak](#flatpak-any-distribution) or the [AppImage](#appimage-any-distribution).
+
+## openSUSE
+
+The release lists the `.rpm` for openSUSE too, but it has not been tested there. Its dependencies use Fedora's package names (`systemd-libs`, `webkit2gtk4.1`, `libayatana-appindicator-gtk3`), so zypper may report them as missing.
+
+```sh
+sudo zypper install ./OpenGHub-*.rpm     # install or update
+sudo zypper remove open-g-hub            # uninstall
+```
+
+If zypper complains about missing dependencies, use the [Flatpak](#flatpak-any-distribution) or the [AppImage](#appimage-any-distribution) instead. A source build is possible, but this repository does not list openSUSE's development package names: you need the openSUSE equivalents of the Fedora list below.
+
+## Build this copy from source (Debian, Ubuntu, Fedora)
+
+This gives you this copy's fixes on a non-Arch system. You build a normal `.deb` or `.rpm` and install it, so the udev rule comes with it.
+
+`logitech update` is **Arch-only**: it uses `makepkg` and `pacman`. On other systems, update with the manual steps below.
+
+**1. Build tools (one time)**
+
+Debian, Ubuntu, Mint, Pop!_OS (same list as the CI workflow):
+
+```sh
+sudo apt install git curl libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libudev-dev libssl-dev build-essential pkg-config patchelf
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh     # installs Rust; pick the default
+. "$HOME/.cargo/env"
+```
+
+Fedora:
+
+```sh
+sudo dnf install git webkit2gtk4.1-devel libsoup3-devel libayatana-appindicator-gtk3-devel librsvg2-devel systemd-devel openssl-devel gcc patchelf rust cargo nodejs npm
+```
+
+You need **Rust 1.77+** and **Node 20+**. Check with `cargo --version` and `node --version`. Debian and Ubuntu often ship an older Node: if `node --version` is missing or below v20, install Node 20 or newer from [nodejs.org](https://nodejs.org/) first.
+
+**2. Get the code**
+
+```sh
+git clone https://github.com/helyx7/Logitech-G-Hub-linux-.git ~/work/Logitech-G-Hub-linux-
+cd ~/work/Logitech-G-Hub-linux-
+```
+
+**3. Build and install**
+
+Debian, Ubuntu, Mint, Pop!_OS:
+
+```sh
+npm ci
+npm run tauri build -- --bundles deb
+sudo apt install ./src-tauri/target/release/bundle/deb/OpenGHub_*_amd64.deb
+```
+
+Fedora:
+
+```sh
+npm ci
+npm run tauri build -- --bundles rpm
+sudo dnf install ./src-tauri/target/release/bundle/rpm/OpenGHub-*.rpm
+```
+
+The first build takes several minutes. Then unplug and replug your device.
+
+**Update**
+
+Debian, Ubuntu, Mint, Pop!_OS:
+
+```sh
+cd ~/work/Logitech-G-Hub-linux-
+git pull
+rm -rf src-tauri/target/release/bundle      # drop old packages so * matches one file
+npm ci
+npm run tauri build -- --bundles deb
+sudo apt install --reinstall ./src-tauri/target/release/bundle/deb/OpenGHub_*_amd64.deb
+```
+
+Fedora:
+
+```sh
+cd ~/work/Logitech-G-Hub-linux-
+git pull
+rm -rf src-tauri/target/release/bundle      # drop old packages so * matches one file
+npm ci
+npm run tauri build -- --bundles rpm
+sudo dnf install ./src-tauri/target/release/bundle/rpm/OpenGHub-*.rpm
+```
+
+The version number often stays the same between commits. If dnf then says the package is already installed, run `sudo dnf reinstall` with the same path. Restart OpenGHub after an update.
+
+**Uninstall:** `sudo apt remove open-g-hub` or `sudo dnf remove open-g-hub`. You can then delete the `~/work/Logitech-G-Hub-linux-` folder.
+
+## Flatpak (any distribution)
+
+The Flatpak is the same program as the `.deb`, in a sandbox. It is not on Flathub yet, so you install the file from the release. It needs the GNOME 50 runtime from Flathub.
+
+**Install.** Download `OpenGHub_x.y.z.flatpak` from the [latest release](https://github.com/Slyvan25/OpenGHub/releases/latest). Then, in the folder where you saved it:
+
+```sh
+flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+flatpak install --user flathub org.gnome.Platform//50
+flatpak install --user OpenGHub_*.flatpak
+flatpak run io.github.slyvan25.OpenGHub
+```
+
+On first start the app offers to install device access. Click **Install** and enter your password. Then unplug and replug your device.
+
+**Update.** Download the newer `.flatpak` and run `flatpak install --user OpenGHub_*.flatpak` again.
+
+**Uninstall**
+
+```sh
+flatpak uninstall --user io.github.slyvan25.OpenGHub
+```
+
+The udev rule the app installed stays on the system. To remove it, see [Removing the udev rule](#removing-the-udev-rule).
+
+## AppImage (any distribution)
+
+**Install.** Download `OpenGHub_x.y.z_amd64.AppImage` from the [latest release](https://github.com/Slyvan25/OpenGHub/releases/latest). Then, in the folder where you saved it:
+
+```sh
+chmod +x OpenGHub_*.AppImage
+./OpenGHub_*.AppImage
+```
+
+On first start the app offers to install device access. Click **Install** and enter your password. Then unplug and replug your device.
+
+**Update.** Download the newer AppImage, make it executable the same way, and delete the old file. If you use *Launch at startup*, turn it off and on again in the new version: the startup entry points to the AppImage's file path.
+
+**Uninstall.** Delete the AppImage file. To remove the udev rule too, see [Removing the udev rule](#removing-the-udev-rule).
+
+## One-time setup: device access
+
+OpenGHub needs read/write access to your Logitech devices (`/dev/hidraw*`) and to `/dev/uinput` (racing-wheel force feedback, gamepad mode and the virtual keyboard for remaps and macros). A small udev rule, [`packaging/70-openghub.rules`](packaging/70-openghub.rules), gives that access to the person logged in at the computer. No other users get it.
+
+| Install | What you do |
+| --- | --- |
+| Arch (`openghub-local` or `openghub-bin`), `.deb`, `.rpm` | Nothing: the package installs the rule and reloads udev. Just replug. |
+| Flatpak, AppImage, `npm run tauri dev` | Click **Install** when the app asks (or *Install device access* on the Devices page). Then replug. |
+
+**Always:** unplug and plug back in your device or its USB receiver once after the rule is installed. Wireless devices also need to be awake: move the mouse or press a key.
+
+**You do not need to join any group** (`input`, `plugdev`, …). The rule uses systemd's `uaccess` tag instead.
+
+**Installing the rule by hand.** Do this only if the in-app button does not work (for example, no polkit on your system). From a copy of this repository:
+
+```sh
+sudo cp packaging/70-openghub.rules /etc/udev/rules.d/
+sudo udevadm control --reload-rules
+sudo udevadm trigger --action=add --subsystem-match=hidraw
+sudo udevadm trigger --action=add --subsystem-match=misc --attr-match=name=uinput
+# then unplug and reconnect the device (or its receiver)
+```
+
+Without a copy of the repository, download the rule first:
+
+```sh
+curl -fsSL -o /tmp/70-openghub.rules https://raw.githubusercontent.com/helyx7/Logitech-G-Hub-linux-/master/packaging/70-openghub.rules
+sudo cp /tmp/70-openghub.rules /etc/udev/rules.d/
+```
+
+Then run the three `udevadm` lines above and replug.
+
+Keep the file name **`70-`**openghub.rules. A `99-` name does not work: it runs after systemd's `73-seat-late.rules`, which is what actually grants the access. [docs/permissions.md](docs/permissions.md) explains why.
+
+**Check it worked**
+
+```sh
+ls -l /dev/hidraw* /dev/uinput
+```
+
+A `+` at the end of the permissions (for example `crw-rw----+`) means your user has access.
+
+### Removing the udev rule
+
+Packages remove their own rule when you uninstall them. A rule installed by the app or by hand lives in `/etc/udev/rules.d/`:
+
+```sh
+sudo rm /etc/udev/rules.d/70-openghub.rules
+sudo udevadm control --reload-rules
+```
+
+## Clean the build cache
+
+`logitech update` keeps Rust's build output in `~/.cache/openghub-target` (or `$XDG_CACHE_HOME/openghub-target`). Because of that, updates rebuild only what changed. It also uses a faster build setting (thin LTO) and skips the test build.
+
+To force a full, cold rebuild, delete the cache and build again:
+
+```sh
+rm -rf ~/.cache/openghub-target
+cd ~/work/Logitech-G-Hub-linux-/packaging/arch-source
+makepkg -sif --nocheck
+git checkout -- PKGBUILD
+```
+
+Running `makepkg` directly is needed here: `logitech update` stops early when the installed version is already the newest. `-f` rebuilds even if a package file exists. The last line undoes the version number `makepkg` writes into the `PKGBUILD`, so the next `logitech update` does not stop on "uncommitted changes".
+
+The cache can grow to a few GB. Deleting it is always safe; the next build is just slower.
+
+For a non-Arch source build, the build output is in `src-tauri/target` instead: `rm -rf ~/work/Logitech-G-Hub-linux-/src-tauri/target`.
+
+## Troubleshooting
+
+**No devices, or only demo devices.** Unplug and replug the device or its receiver. Wake wireless devices. Then check access with `ls -l /dev/hidraw*` (see [Check it worked](#one-time-setup-device-access)). Quit Solaar, Piper and `ratbagd` (`systemctl stop ratbagd`): they talk to the same device and get in the way.
+
+**Permission denied, or no `+` on `/dev/hidraw*`.** The rule is missing, misnamed or not loaded. Look for it:
+
+```sh
+ls /etc/udev/rules.d/ /usr/lib/udev/rules.d/ | grep openghub
+```
+
+You should see `70-openghub.rules`. If you see `99-openghub.rules`, delete it (`sudo rm /etc/udev/rules.d/99-openghub.rules`) and install the `70-` rule. Then run the `udevadm` lines from [Installing the rule by hand](#one-time-setup-device-access) and replug.
+
+**Racing wheel has no force feedback, or remaps do nothing.** Check `ls -l /dev/uinput` shows a `+`. If `/dev/uinput` does not exist, load the module with `sudo modprobe uinput`, then run the `udevadm` lines again.
+
+**Flatpak: "Install" does nothing, or Games / LIGHTSYNC effects fail.** The Flatpak runs these helpers on the host through `flatpak-spawn --host`. That needs the `org.freedesktop.Flatpak` permission, which the app has by default. If you changed its permissions (for example in Flatseal), reset them:
+
+```sh
+flatpak override --user --reset io.github.slyvan25.OpenGHub
+```
+
+The "Install" button also needs `pkexec` (polkit) on the host. Without it, [install the rule by hand](#one-time-setup-device-access).
+
+**AppImage opens a black window.** Use the newest release AppImage; [docs/permissions.md](docs/permissions.md#appimage) explains the cause.
+
+**The app won't open.** Run it from a terminal (`logitech --wait`, `openghub`, or `flatpak run io.github.slyvan25.OpenGHub`) and read the error. Include it when you ask for help.
+
+More help: [beginner guide → Troubleshooting](docs/GUIDE.md#8-troubleshooting) and [docs/permissions.md](docs/permissions.md).
 
 ## What you get
 
@@ -111,20 +449,19 @@ Native games and anything through SDL see OpenGHub's virtual wheel with full for
 | --- | --- |
 | Configuration (profiles, settings) | `~/.config/openghub/config.json` |
 | Device renders, layouts, firmware packages, backups | `~/.local/share/openghub/` |
-| udev rule | `/etc/udev/rules.d/70-openghub.rules` (installed by the package or from the app) |
+| udev rule | `/usr/lib/udev/rules.d/70-openghub.rules` (installed by a package) or `/etc/udev/rules.d/70-openghub.rules` (installed from the app or by hand) |
 | Launch at startup | `~/.config/autostart/openghub.desktop` |
 
-## Building from source
+## Developing
 
 ```sh
-# Debian/Ubuntu: sudo apt install libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libudev-dev libssl-dev build-essential pkg-config patchelf
-# Fedora:        sudo dnf install webkit2gtk4.1-devel libayatana-appindicator-gtk3-devel librsvg2-devel systemd-devel openssl-devel gcc patchelf
 npm install
 npm run tauri dev            # against your hardware
+npm run dev                  # browser only, against the mock backend
 npm run tauri build          # .deb, .rpm and AppImage in src-tauri/target/release/bundle
 ```
 
-Rust 1.77+ and Node 20+. `npm run dev` serves the interface in a browser against a mock backend, handy for UI work without hardware. Tests: `cargo test --lib` in `src-tauri`, `npm run check` for the frontend. More in [docs/development.md](docs/development.md).
+Build tools are the same as in [Build this copy from source](#build-this-copy-from-source-debian-ubuntu-fedora) (Arch: `git base-devel rust nodejs npm`). Plain `cargo build` makes a dev binary that expects the Vite dev server, so use `npm run tauri ...`. Tests: `cargo test --lib` in `src-tauri`, `npm run check` for the frontend. More in [docs/development.md](docs/development.md).
 
 ## Documentation
 

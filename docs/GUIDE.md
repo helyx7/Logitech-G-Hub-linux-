@@ -49,6 +49,9 @@ ln -sf ~/work/Logitech-G-Hub-linux-/scripts/logitech ~/.local/bin/logitech
 logitech update
 ```
 
+Not the owner of this GitHub repository? Same command: it notices and skips the owner-only steps
+(see [Update](#7-update)). Other distributions: see [the README](../README.md#which-install-should-i-pick).
+
 `logitech update` builds an Arch package called `openghub-local` and installs it with
 `pacman`, so you can remove it cleanly later. If you installed `openghub-bin` before,
 pacman offers to replace it: answer **y**.
@@ -137,6 +140,13 @@ unsaved edits in the repository or if the original project's changes clash with 
 repository's. The message tells you what to do.
 
 Options: `logitech update --no-upstream` skips step 2, `--no-push` skips step 3.
+
+**Not your own repository?** Steps 2 and 3 only work for the owner of the GitHub repository.
+If you cloned someone else's copy, `logitech update` sees you have no push access and skips
+both: it gets that copy as it is.
+
+**Force a full rebuild.** Updates reuse the build cache in `~/.cache/openghub-target`. See
+[Clean the build cache](../README.md#clean-the-build-cache) to start from scratch.
 
 ## 8. Troubleshooting
 
