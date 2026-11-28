@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use hidapi::HidApi;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
 
 use crate::hidpp::features::{self, BatteryState, DpiState, ReportRateState};
@@ -222,6 +222,18 @@ pub enum EmptyReason {
 /// concurrent writes to one device would interleave replies.
 pub struct DeviceManager {
     inner: Mutex<Inner>,
+    /// Signalled when `apply_assignments` may have added a plan, so the button
+    /// pump can sleep while no device has one (see `wait_for_plans`).
+    plans_ready: Condvar,
+}
+
+/// Wakes the button pump when dropped; see `DeviceManager::apply_assignments`.
+struct WakePump<'a>(&'a Condvar);
+
+impl Drop for WakePump<'_> {
+    fn drop(&mut self) {
+        self.0.notify_all();
+    }
 }
 
 struct Inner {
@@ -289,6 +301,17 @@ impl DeviceManager {
                     .map(|message| EmptyReason::HidUnavailable { message }),
                 init_error,
             }),
+            plans_ready: Condvar::new(),
+        }
+    }
+
+    /// Blocks while no device has a software-mode plan, so the button pump
+    /// does not wake every few milliseconds for nothing. Re-checks every
+    /// couple of seconds as a safety net.
+    pub fn wait_for_plans(&self) {
+        let mut inner = self.inner.lock();
+        while inner.plans.is_empty() {
+            self.plans_ready.wait_for(&mut inner, std::time::Duration::from_secs(2));
         }
     }
 
@@ -325,6 +348,12 @@ impl DeviceManager {
 
     pub fn snapshot(&self, id: &str) -> Option<DeviceSnapshot> {
         self.inner.lock().snapshots.get(id).cloned()
+    }
+
+    /// Reads a few fields of a snapshot without cloning all of it — for hot
+    /// paths such as the lighting loop.
+    pub fn with_snapshot<T>(&self, id: &str, f: impl FnOnce(&DeviceSnapshot) -> T) -> Option<T> {
+        self.inner.lock().snapshots.get(id).map(f)
     }
 
     /// Re-reads the live state (battery, DPI, rate) of one device.
@@ -529,6 +558,9 @@ impl DeviceManager {
         macros: &[MacroDef],
         watch_all: bool,
     ) -> Result<AssignmentReport> {
+        // Declared before `inner`, so it drops (and wakes the pump) after the
+        // lock is released, on every return path.
+        let _wake = WakePump(&self.plans_ready);
         let mut inner = self.inner.lock();
         let mut report = AssignmentReport::default();
         let all_assignments = assignments;
@@ -905,6 +937,9 @@ impl DeviceManager {
         mut report: impl FnMut(&str, u8),
     ) -> Result<()> {
         use crate::firmware;
+        if package.image_sha256.is_empty() || package.depot_mac.is_empty() {
+            return Err(Error::other("no verified hash for this firmware package; refusing to flash (check for updates again)"));
+        }
         let image = std::fs::read(&package.image).map_err(|e| Error::other(format!("cannot read the firmware image: {e}")))?;
         if !crate::depot::sha256_hex(&image).eq_ignore_ascii_case(&package.image_sha256) {
             return Err(Error::other("the cached firmware image is corrupt (hash mismatch); check for updates again"));
@@ -1150,12 +1185,49 @@ impl DeviceManager {
             .map_err(|e| Error::other(format!("{} is not a valid backup: {e}", path.display())))?;
 
         let mut inner = self.inner.lock();
+        let product_id = inner.snapshots.get(id).map(|s| s.product_id).unwrap_or(0);
+        if product_id == 0 || backup.product_id != product_id {
+            return Err(Error::other(format!(
+                "backup is for product id {:04x}, but the connected device is {:04x}; refusing to restore",
+                backup.product_id, product_id
+            )));
+        }
         inner.with_handle(id, |h| {
-            let mut written = 0;
+            let info = onboard::read_info(h)?;
+            let b = &backup.info;
+            if b.memory_model != info.memory_model
+                || b.profile_format != info.profile_format
+                || b.macro_format != info.macro_format
+                || b.sector_count != info.sector_count
+                || b.sector_size != info.sector_size
+            {
+                return Err(Error::other("backup memory layout does not match the connected device; refusing to restore"));
+            }
+            if backup.sectors.len() != info.sector_count as usize {
+                return Err(Error::other(format!(
+                    "backup has {} sectors, the device has {}; refusing to restore",
+                    backup.sectors.len(),
+                    info.sector_count
+                )));
+            }
+            // Decode and size-check every sector before writing any of them.
+            let mut decoded = Vec::with_capacity(backup.sectors.len());
             for (sector, hex) in backup.sectors.iter().enumerate() {
+                let bytes = onboard::decode_hex(hex)?;
+                if bytes.len() != info.sector_size as usize {
+                    return Err(Error::other(format!(
+                        "backup sector {sector} is {} bytes, expected {}; refusing to restore",
+                        bytes.len(),
+                        info.sector_size
+                    )));
+                }
+                decoded.push(bytes);
+            }
+            let mut written = 0;
+            for (sector, bytes) in decoded.iter().enumerate() {
                 // Sector 0 is the directory; restoring it last would be safer,
                 // but the device rejects an inconsistent directory anyway.
-                onboard::restore_sector(h, sector as u16, hex)?;
+                onboard::write_sector(h, sector as u16, bytes)?;
                 written += 1;
             }
             Ok(written)

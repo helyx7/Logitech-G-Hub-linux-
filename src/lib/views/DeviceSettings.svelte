@@ -212,10 +212,47 @@
 
   /** Release notes are Logitech's HTML fragments; keep only list/paragraph tags. */
   function safeNotes(html: string): string {
-    return html
-      .replace(/<!--[\s\S]*?-->/g, "")
-      .replace(/<(?!\/?(ul|ol|li|p|br|b|strong|i|em)\b)[^>]*>/gi, "")
-      .replace(/\son\w+="[^"]*"/gi, "");
+    // Parse inertly (DOMParser runs no scripts), then rebuild from an
+    // allowlist: unknown elements keep only their text, attributes are
+    // dropped except an http(s) href on <a>.
+    const allowed = new Set(["b", "i", "em", "strong", "p", "ul", "ol", "li", "br", "a", "code", "pre", "h1", "h2", "h3", "h4"]);
+    const dropWithContent = new Set(["script", "style", "template", "iframe", "object", "embed", "noscript", "svg", "math"]);
+    const src = new DOMParser().parseFromString(html, "text/html");
+    const out = document.createElement("div");
+    const copy = (from: Node, to: Node) => {
+      for (const child of Array.from(from.childNodes)) {
+        if (child.nodeType === Node.TEXT_NODE) {
+          to.appendChild(document.createTextNode(child.textContent ?? ""));
+        } else if (child.nodeType === Node.ELEMENT_NODE) {
+          const el = child as Element;
+          const tag = el.tagName.toLowerCase();
+          if (dropWithContent.has(tag)) continue;
+          if (!allowed.has(tag)) {
+            copy(el, to);
+            continue;
+          }
+          const clean = document.createElement(tag);
+          if (tag === "a") {
+            const href = el.getAttribute("href") ?? "";
+            try {
+              const url = new URL(href);
+              if (url.protocol === "http:" || url.protocol === "https:") {
+                clean.setAttribute("href", url.href);
+                clean.setAttribute("target", "_blank");
+                clean.setAttribute("rel", "noopener noreferrer");
+              }
+            } catch {
+              // Relative or malformed href: keep the text, drop the link.
+            }
+          }
+          copy(el, clean);
+          to.appendChild(clean);
+        }
+        // Comments and everything else are dropped.
+      }
+    };
+    copy(src.body, out);
+    return out.innerHTML;
   }
 
   const blockerText: Record<string, string> = {

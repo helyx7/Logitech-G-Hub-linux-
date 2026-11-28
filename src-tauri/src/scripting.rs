@@ -17,10 +17,11 @@
 use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use mlua::{Lua, Value};
+use mlua::{HookTriggers, Lua, LuaOptions, StdLib, Value};
 use parking_lot::Mutex;
 
 use crate::keymap;
@@ -47,6 +48,8 @@ struct Running {
     tx: Sender<ScriptEvent>,
     thread: JoinHandle<()>,
     profile_id: String,
+    /// Set when the script ignores `Stop`; a Lua hook then aborts it.
+    abort: Arc<AtomicBool>,
 }
 
 /// Owns the running script and its log.
@@ -107,8 +110,14 @@ impl Scripting {
         if let Some(r) = self.running.lock().take() {
             let _ = r.tx.send(ScriptEvent::Stop);
             // The script may be inside Sleep(); give it a moment, then move on.
-            let deadline = Instant::now() + Duration::from_millis(1500);
+            let start = Instant::now();
+            let deadline = start + Duration::from_millis(1500);
             while !r.thread.is_finished() && Instant::now() < deadline {
+                // Still busy after a grace period: likely a loop that never
+                // returns to the event queue, so have the hook abort it.
+                if start.elapsed() >= Duration::from_millis(300) {
+                    r.abort.store(true, Ordering::SeqCst);
+                }
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
@@ -146,14 +155,38 @@ impl Scripting {
         let primary = Arc::clone(&self.primary_events);
         let source = source.to_string();
         let name = profile_id.to_string();
+        let abort = Arc::new(AtomicBool::new(false));
+        let abort_run = Arc::clone(&abort);
         Self::push_log(&log, format!("[{}] script started", stamp()));
         log::info!("lua script for profile {profile_id} started");
         let thread = std::thread::Builder::new()
             .name("lua-script".into())
-            .spawn(move || run(source, rx, log, pressed, primary, injector, host))
+            .spawn(move || run(source, rx, log, pressed, primary, injector, host, abort_run))
             .expect("script thread");
-        *self.running.lock() = Some(Running { tx, thread, profile_id: name });
+        *self.running.lock() = Some(Running { tx, thread, profile_id: name, abort });
     }
+}
+
+/// A Lua state with only the pure standard libraries: no `os`, `io`,
+/// `package` or `debug`, and no file loaders. The G HUB API is registered on
+/// top of this.
+fn new_sandboxed_lua() -> mlua::Result<Lua> {
+    let libs = StdLib::COROUTINE | StdLib::TABLE | StdLib::STRING | StdLib::UTF8 | StdLib::MATH;
+    let lua = Lua::new_with(libs, LuaOptions::default())?;
+    lua.load(
+        r##"
+        dofile, loadfile = nil, nil
+        local raw_load = load
+        -- Text chunks only; an explicit env (even nil) is passed through as given.
+        load = function(chunk, name, _, ...)
+          if select("#", ...) > 0 then return raw_load(chunk, name, "t", ...) end
+          return raw_load(chunk, name, "t")
+        end
+        "##,
+    )
+    .set_name("sandbox")
+    .exec()?;
+    Ok(lua)
 }
 
 fn stamp() -> String {
@@ -221,8 +254,26 @@ fn run(
     primary: Arc<Mutex<bool>>,
     injector: Arc<Injector>,
     host: Sender<HostRequest>,
+    abort: Arc<AtomicBool>,
 ) {
-    let lua = Lua::new();
+    let lua = match new_sandboxed_lua() {
+        Ok(l) => l,
+        Err(e) => {
+            log::warn!("could not create the lua state: {e}");
+            Scripting::push_log(&log, format!("error: {e}"));
+            return;
+        }
+    };
+    {
+        let abort = Arc::clone(&abort);
+        lua.set_hook(HookTriggers::new().every_nth_instruction(10_000), move |_, _| {
+            if abort.load(Ordering::Relaxed) {
+                Err(mlua::Error::RuntimeError("script stopped".into()))
+            } else {
+                Ok(())
+            }
+        });
+    }
     let started = Instant::now();
     let logln = {
         let log = Arc::clone(&log);
@@ -260,10 +311,21 @@ fn run(
             Ok(())
         });
     }
-    reg!("Sleep", |_, ms: u64| {
-        std::thread::sleep(Duration::from_millis(ms.min(60_000)));
-        Ok(())
-    });
+    {
+        let abort = Arc::clone(&abort);
+        reg!("Sleep", move |_, ms: u64| {
+            // Sleep in slices so a stop is noticed mid-Sleep.
+            let end = Instant::now() + Duration::from_millis(ms.min(60_000));
+            while !abort.load(Ordering::Relaxed) {
+                let left = end.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                std::thread::sleep(left.min(Duration::from_millis(20)));
+            }
+            Ok(())
+        });
+    }
     reg!("GetRunningTime", move |_, ()| Ok(started.elapsed().as_millis() as u64));
     reg!("GetDate", |_, fmt: Option<String>| {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
@@ -492,7 +554,7 @@ mod tests {
 
     #[test]
     fn printf_subset() {
-        let lua = Lua::new();
+        let lua = new_sandboxed_lua().unwrap();
         let s = lua.create_string("event %d fired\n").unwrap();
         let args = mlua::Variadic::from_iter([Value::String(s), Value::Integer(7)]);
         assert_eq!(format_args(&args), "event 7 fired");
@@ -517,5 +579,35 @@ mod tests {
         assert!(log.contains("PROFILE_ACTIVATED 0"), "{log}");
         assert!(log.contains("MOUSE_BUTTON_PRESSED 4"), "{log}");
         assert!(log.contains("PROFILE_DEACTIVATED 0"), "{log}");
+    }
+
+    #[test]
+    fn sandbox_has_no_os_or_io() {
+        let lua = new_sandboxed_lua().unwrap();
+        let ok: bool = lua
+            .load(r#"return os == nil and io == nil and package == nil and debug == nil and dofile == nil and loadfile == nil and string ~= nil and math ~= nil and table ~= nil"#)
+            .eval()
+            .unwrap();
+        assert!(ok);
+        assert_eq!(lua.load(r#"return load("return 1 + 1")()"#).eval::<i64>().unwrap(), 2);
+    }
+
+    #[test]
+    fn stop_ends_an_infinite_loop() {
+        let sc = Scripting::new();
+        let inj = Arc::new(Injector::new());
+        let (tx, _rx) = mpsc::channel();
+        sc.start("p", r#"
+            function OnEvent(event, arg)
+              if event == "PROFILE_ACTIVATED" then
+                while true do end
+              end
+            end
+        "#, inj, tx);
+        std::thread::sleep(Duration::from_millis(100));
+        sc.stop();
+        std::thread::sleep(Duration::from_millis(100));
+        let log = sc.log_lines().join("\n");
+        assert!(log.contains("script stopped"), "{log}");
     }
 }

@@ -65,7 +65,8 @@
         unArt();
         unNav();
       };
-      await Promise.all([configStore.load(), deviceStore.load(), artwork.load()]);
+      // `false`: the backend already scans at startup; reuse that scan.
+      await Promise.all([configStore.load(), deviceStore.load(false), artwork.load()]);
       dismissSplash();
       if (!api.isTauri) {
         ui.toast("Running outside Tauri — showing mock devices.", "info", 6000);

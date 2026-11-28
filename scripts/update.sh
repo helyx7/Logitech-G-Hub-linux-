@@ -12,6 +12,7 @@
 #
 # It stops, changing nothing, when you have uncommitted changes or when the
 # upstream merge conflicts with your changes.
+# Without push access to origin it skips steps 2 and 3 on its own.
 set -euo pipefail
 
 UPSTREAM_URL="https://github.com/Slyvan25/OpenGHub.git"
@@ -44,6 +45,18 @@ before="$(git rev-parse HEAD)"
 
 say "Pulling your repository"
 git pull --ff-only origin "$BRANCH" || fail "Could not fast-forward from origin. Your local branch and GitHub have diverged."
+
+# Merging upstream only makes sense when the result can be pushed back:
+# a local-only merge commit would make the next `git pull --ff-only` fail.
+# People who cloned someone else's repository have no push access, so they
+# just follow origin (whose owner merges upstream). The dry run never prompts.
+if (( use_upstream && push )) &&
+   ! GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh} -o BatchMode=yes" \
+     git push --dry-run --quiet origin "HEAD:refs/heads/$BRANCH" >/dev/null 2>&1; then
+    echo "No push access to origin: following it only (its owner merges upstream)."
+    use_upstream=0
+    push=0
+fi
 
 if (( use_upstream )); then
     say "Checking the original OpenGHub project for updates"
@@ -78,5 +91,8 @@ cd packaging/arch-source
 # makepkg writes the computed version back into the PKGBUILD; undo that so
 # the repository stays clean for the next update.
 trap 'git -C "$repo" checkout --quiet -- packaging/arch-source/PKGBUILD' EXIT
-makepkg -si --needed --cleanbuild
+# No --cleanbuild: the PKGBUILD keeps cargo output in ~/.cache/openghub-target
+# so updates rebuild only what changed. --nocheck skips the second (test)
+# compile; run `cargo test` in src-tauri to test.
+makepkg -si --needed --nocheck
 say "Done. Restart OpenGHub to use the new version."

@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 use std::io::Read;
-use std::os::fd::{AsRawFd, IntoRawFd};
+use std::os::fd::AsRawFd;
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -158,17 +158,18 @@ impl ScreenSource {
         let pipeline = format!(
             "pipewiresrc fd={inherited} path={node} do-timestamp=true ! videoconvert ! videoscale ! video/x-raw,format=RGB,width={THUMB_W},height={THUMB_H} ! videorate ! video/x-raw,framerate=20/1 ! fdsink fd=1 sync=false"
         );
-        let mut child = crate::sandbox::host_command("gst-launch-1.0", &[inherited])
+        let spawned = crate::sandbox::host_command("gst-launch-1.0", &[inherited])
             .arg("-q")
             .args(pipeline.split(' '))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| Error::other(format!("gst-launch-1.0 is needed for the screen sampler: {e}")))?;
+            .spawn();
+        // Close our copy of the dup whether or not the spawn worked.
         unsafe {
             libc::close(inherited);
         }
+        let mut child = spawned.map_err(|e| Error::other(format!("gst-launch-1.0 is needed for the screen sampler: {e}")))?;
         let mut stdout = child.stdout.take().expect("piped");
 
         let latest: Arc<Mutex<Option<Frame>>> = Arc::new(Mutex::new(None));
@@ -191,14 +192,12 @@ impl ScreenSource {
         }
 
         // Hold the session (and the fd) for as long as the source lives.
-        let keep_fd = fd.into_raw_fd();
+        // The owned fd lives in the task, so aborting it on drop closes it.
         let session_task = tauri::async_runtime::spawn(async move {
             let _proxy = proxy;
             let _session = session;
+            let _fd = fd;
             std::future::pending::<()>().await;
-            unsafe {
-                libc::close(keep_fd);
-            }
         });
 
         Ok(ScreenSource { latest, child: Mutex::new(Some(child)), stop, _session_task: session_task, restore_token: token })
@@ -402,6 +401,8 @@ pub struct LightSync {
     pub last_error: Mutex<Option<String>>,
     /// Last RPM-LED mask sent per wheel.
     wheel_masks: Mutex<HashMap<String, u8>>,
+    /// Poked when the effect table changes, so the idle loop can sleep.
+    changed: tokio::sync::Notify,
 }
 
 impl Default for LightSync {
@@ -420,6 +421,7 @@ impl LightSync {
             restore_token: Mutex::new(None),
             last_error: Mutex::new(None),
             wheel_masks: Mutex::new(HashMap::new()),
+            changed: tokio::sync::Notify::new(),
         }
     }
 
@@ -428,6 +430,7 @@ impl LightSync {
         *self.effects.lock() = effects;
         self.sent.lock().clear();
         self.wheel_masks.lock().clear();
+        self.changed.notify_one();
     }
 
     pub fn set_zone(&self, key: ZoneKey, effect: Option<SoftwareEffect>) {
@@ -442,6 +445,8 @@ impl LightSync {
         }
         self.sent.lock().remove(&key);
         self.wheel_masks.lock().remove(&key.0);
+        drop(e);
+        self.changed.notify_one();
     }
 
     pub fn effects(&self) -> HashMap<ZoneKey, SoftwareEffect> {
@@ -501,7 +506,9 @@ impl LightSync {
     /// a 0-1 level (loudness, or the region's brightness) for targets that
     /// have a bar of LEDs rather than a colour — a wheel's RPM LEDs.
     pub fn tick(&self) -> Vec<(ZoneKey, [u8; 3], f32)> {
-        let effects = self.effects.lock().clone();
+        // Read in place: cloning the table (strings and all) 20 times a
+        // second is not needed. Lock order effects → sent, as in `set_zone`.
+        let effects = self.effects.lock();
         if effects.is_empty() {
             return vec![];
         }
@@ -510,8 +517,8 @@ impl LightSync {
         let mut out = Vec::new();
         let mut sent = self.sent.lock();
         let now = Instant::now();
-        for (key, fx) in effects {
-            let (rgb, level) = match &fx {
+        for (key, fx) in effects.iter() {
+            let (rgb, level) = match fx {
                 SoftwareEffect::Screen { region, brightness } => {
                     let Some(f) = &frame else { continue };
                     let avg = f.average(region);
@@ -522,13 +529,13 @@ impl LightSync {
                     (scale(audio_colour(l, low, mid, high, *sensitivity), *brightness), audio_level(l, *sensitivity))
                 }
             };
-            let changed = match sent.get(&key) {
+            let changed = match sent.get(key) {
                 Some((last, at)) => distance(*last, rgb) >= 4 || now.duration_since(*at) > Duration::from_secs(2),
                 None => true,
             };
             if changed {
                 sent.insert(key.clone(), (rgb, now));
-                out.push((key, rgb, level));
+                out.push((key.clone(), rgb, level));
             }
         }
         out
@@ -613,6 +620,14 @@ pub fn spawn(app: tauri::AppHandle) {
         let sync = app.state::<Arc<LightSync>>().inner().clone();
         let manager_app = app.clone();
         loop {
+            if !sync.active() {
+                // Nothing to stream: let the sources go, then sleep until an
+                // effect is set instead of waking every tick. `notify_one`
+                // keeps a permit, so a change made meanwhile is not missed.
+                sync.reconcile_sources().await;
+                sync.changed.notified().await;
+                continue;
+            }
             tokio::time::sleep(TICK).await;
             sync.reconcile_sources().await;
             if !sync.active() {
@@ -630,7 +645,7 @@ pub fn spawn(app: tauri::AppHandle) {
                 for ((device, zone), rgb, level) in updates {
                     // A wheel has no colour zones, only its row of RPM LEDs:
                     // the level lights them up as a bar.
-                    if let Some(leds) = manager.snapshot(&device).and_then(|s| s.wheel).map(|w| w.rpm_leds).filter(|n| *n > 0) {
+                    if let Some(leds) = manager.with_snapshot(&device, |s| s.wheel.as_ref().map(|w| w.rpm_leds)).flatten().filter(|n| *n > 0) {
                         if let Some(mask) = sync2.led_mask(&device, level, leds) {
                             if let Err(e) = manager.set_wheel_leds(&device, mask) {
                                 log::debug!("lightsync LEDs on {device} failed: {e}");
@@ -643,7 +658,7 @@ pub fn spawn(app: tauri::AppHandle) {
                         log::debug!("lightsync write to {device} zone {zone} failed: {e}");
                         // A device in on-board memory mode refuses live colours;
                         // say so instead of silently sampling into the void.
-                        let onboard = manager.snapshot(&device).and_then(|s| s.onboard_mode) == Some(true);
+                        let onboard = manager.with_snapshot(&device, |s| s.onboard_mode).flatten() == Some(true);
                         failed = Some(if onboard {
                             "The device is in on-board memory mode, which ignores live lighting. Turn it off to run this effect.".to_string()
                         } else {

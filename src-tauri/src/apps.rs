@@ -14,7 +14,7 @@
 //! process it launches, so detection reads `/proc/*/environ` rather than asking
 //! the compositor which window is focused — which Wayland will not tell us.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
@@ -117,7 +117,8 @@ struct Loaded {
     apps: Vec<Application>,
     commands: HashMap<String, ApplicationCommands>,
     by_steam_id: HashMap<String, String>,
-    by_executable: HashMap<String, String>,
+    /// Sorted, so a `comm` prefix lookup is a range query (see `detect_running`).
+    by_executable: BTreeMap<String, String>,
 }
 
 /// In-memory database plus its on-disk cache.
@@ -213,7 +214,7 @@ impl AppDatabase {
         let mut apps = Vec::with_capacity(db.applications.len());
         let mut commands = HashMap::new();
         let mut by_steam_id = HashMap::new();
-        let mut by_executable = HashMap::new();
+        let mut by_executable = BTreeMap::new();
 
         let mut seen_ids = std::collections::HashSet::new();
         for raw in db.applications {
@@ -319,58 +320,113 @@ impl AppDatabase {
     /// that is authoritative. Then executable basename, for games launched some
     /// other way. Returns the application id.
     pub fn detect_running(&self) -> Option<String> {
+        self.detect_running_cached(&mut ProcessCache::default())
+    }
+
+    /// `detect_running` for a caller that polls: `cache` keeps each process's
+    /// `SteamAppId` between calls, so only new processes (or ones whose `comm`
+    /// changed, i.e. that exec'd) have their environment read again.
+    pub fn detect_running_cached(&self, cache: &mut ProcessCache) -> Option<String> {
         let guard = self.inner.read();
         let l = guard.as_ref()?;
         let mut by_exe: Option<String> = None;
+        let mut seen: Vec<u32> = Vec::with_capacity(cache.procs.len() + 16);
+        let mut found: Option<String> = None;
 
         for entry in std::fs::read_dir("/proc").ok()?.flatten() {
             let name = entry.file_name();
             let Some(pid) = name.to_str().filter(|s| s.chars().all(|c| c.is_ascii_digit())) else {
                 continue;
             };
+            let Ok(pid_num) = pid.parse::<u32>() else { continue };
             let base = PathBuf::from("/proc").join(pid);
 
             // Launchers and runtime helpers carry the game's SteamAppId too,
             // and some (Gaijin's launcher for War Thunder) stay open after the
             // game quits; they must not keep the game's profile active.
-            let comm = std::fs::read_to_string(base.join("comm")).unwrap_or_default();
-            if is_helper_process(comm.trim()) {
+            let Ok(comm) = std::fs::read_to_string(base.join("comm")) else { continue };
+            let comm = comm.trim().to_ascii_lowercase();
+            seen.push(pid_num);
+            if is_helper_process(&comm) {
                 continue;
             }
 
-            if let Ok(environ) = std::fs::read(base.join("environ")) {
-                for var in environ.split(|b| *b == 0) {
-                    if let Some(id) = var.strip_prefix(b"SteamAppId=") {
-                        if let Ok(id) = std::str::from_utf8(id) {
-                            if let Some(app) = l.by_steam_id.get(id) {
-                                return Some(app.clone());
-                            }
-                            // An installed game Logitech does not list: its
-                            // id is the one `games::scan` gave it.
-                            if !id.is_empty() && id != "0" && id.chars().all(|c| c.is_ascii_digit()) {
-                                return Some(format!("steam:{id}"));
+            let cached = match cache.procs.get(&pid_num) {
+                Some(c) if c.comm == comm => c,
+                _ => {
+                    let mut steam_ids = Vec::new();
+                    if let Ok(environ) = std::fs::read(base.join("environ")) {
+                        for var in environ.split(|b| *b == 0) {
+                            if let Some(id) = var.strip_prefix(b"SteamAppId=") {
+                                if let Ok(id) = std::str::from_utf8(id) {
+                                    steam_ids.push(id.to_string());
+                                }
                             }
                         }
                     }
+                    cache.procs.insert(pid_num, CachedProcess { comm: comm.clone(), steam_ids });
+                    &cache.procs[&pid_num]
                 }
+            };
+
+            for id in &cached.steam_ids {
+                if let Some(app) = l.by_steam_id.get(id) {
+                    found = Some(app.clone());
+                    break;
+                }
+                // An installed game Logitech does not list: its
+                // id is the one `games::scan` gave it.
+                if !id.is_empty() && id != "0" && id.chars().all(|c| c.is_ascii_digit()) {
+                    found = Some(format!("steam:{id}"));
+                    break;
+                }
+            }
+            if found.is_some() {
+                break;
             }
 
             if by_exe.is_none() {
-                if let Ok(comm) = std::fs::read_to_string(base.join("comm")) {
-                    let comm = comm.trim().to_ascii_lowercase();
-                    // `comm` is truncated to 15 chars; match on prefix of the exe name.
-                    if let Some((_, app)) = l
-                        .by_executable
-                        .iter()
-                        .find(|(exe, _)| exe.starts_with(&comm) && comm.len() >= 6)
-                    {
-                        by_exe = Some(app.clone());
-                    }
+                // `comm` is truncated to 15 chars; match on prefix of the exe name.
+                if let Some(app) = exe_prefix_match(&l.by_executable, &comm) {
+                    by_exe = Some(app.clone());
                 }
             }
         }
-        by_exe
+        if found.is_none() {
+            // Forget processes that are gone (only after a full walk, so an
+            // early Steam hit does not drop live entries).
+            seen.sort_unstable();
+            cache.procs.retain(|pid, _| seen.binary_search(pid).is_ok());
+        }
+        found.or(by_exe)
     }
+}
+
+/// The application whose executable starts with `comm` (6+ chars). The keys
+/// starting with `comm` sort right after it, so the first key at or after
+/// `comm` is the only one to test.
+fn exe_prefix_match<'a>(by_executable: &'a BTreeMap<String, String>, comm: &str) -> Option<&'a String> {
+    if comm.len() < 6 {
+        return None;
+    }
+    by_executable
+        .range::<str, _>((std::ops::Bound::Included(comm), std::ops::Bound::Unbounded))
+        .next()
+        .filter(|(exe, _)| exe.starts_with(comm))
+        .map(|(_, app)| app)
+}
+
+/// What `detect_running_cached` remembers per PID between polls.
+#[derive(Default)]
+pub struct ProcessCache {
+    procs: HashMap<u32, CachedProcess>,
+}
+
+struct CachedProcess {
+    /// Lower-cased `comm`; a change means the process exec'd something else.
+    comm: String,
+    /// Every `SteamAppId=` value in its environment, in order.
+    steam_ids: Vec<String>,
 }
 
 /// Processes that run alongside a game without being it: launchers, Steam's
@@ -390,6 +446,26 @@ fn is_helper_process(comm: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exe_prefix_match_finds_truncated_comm() {
+        let map: BTreeMap<String, String> = [
+            ("titanfall2.exe", "tf2"),
+            ("rainbowsix.exe", "r6"),
+            ("rainbowsix_vulkan.exe", "r6v"),
+            ("eldenring.exe", "er"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        assert_eq!(exe_prefix_match(&map, "titanfall2.exe").map(String::as_str), Some("tf2"));
+        // 15-char truncation of "rainbowsix_vulkan.exe".
+        assert_eq!(exe_prefix_match(&map, "rainbowsix_vulk").map(String::as_str), Some("r6v"));
+        assert_eq!(exe_prefix_match(&map, "eldenring").map(String::as_str), Some("er"));
+        assert_eq!(exe_prefix_match(&map, "titan").map(String::as_str), None, "under 6 chars");
+        assert_eq!(exe_prefix_match(&map, "zzzzzzz").map(String::as_str), None);
+        assert_eq!(exe_prefix_match(&map, "rainbowsiy").map(String::as_str), None);
+    }
 
     const SAMPLE: &str = r##"{"applications":[
       {"applicationId":"cs2","name":"Counter-Strike 2","poster_url":"images/x/cs2.jpg",

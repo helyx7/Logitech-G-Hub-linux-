@@ -45,13 +45,23 @@
   /** "WAR THUNDER", "War-Thunder" and "warthunder" all match "war thunder". */
   const fold = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
 
-  /** Installed games first — those are what a profile is usually for. */
+  /** Installed games first — those are what a profile is usually for.
+   *  Folded and sorted once per load (the sort is stable), not per keystroke. */
+  const indexed = $derived(
+    apps
+      .map((app) => ({ app, key: fold(app.name), inst: installed.has(app.id) }))
+      .sort((a, b) => Number(b.inst) - Number(a.inst)),
+  );
+
   const filtered = $derived.by(() => {
     const q = fold(search);
-    const list = q ? apps.filter((a) => fold(a.name).includes(q)) : apps;
-    return [...list]
-      .sort((a, b) => Number(installed.has(b.id)) - Number(installed.has(a.id)))
-      .slice(0, 60);
+    const out: Application[] = [];
+    for (const e of indexed) {
+      if (q && !e.key.includes(q)) continue;
+      out.push(e.app);
+      if (out.length === 60) break;
+    }
+    return out;
   });
 
   async function refresh() {

@@ -150,6 +150,15 @@ pub fn refresh_catalog() -> Result<Catalog> {
             catalog.failed.push(format!("{}: encrypted", entry.name));
             continue;
         }
+        if !is_plain_file_name(&entry.name) {
+            catalog.failed.push(format!("{}: depot name is not a plain file name", entry.name));
+            continue;
+        }
+        if entry.mac.is_empty() {
+            // Without the depository's checksum nothing vouches for the image.
+            catalog.failed.push(format!("{}: depository lists no checksum; refusing to use it for flashing", entry.name));
+            continue;
+        }
         if let Some(p) = previous.packages.iter().find(|p| p.depot == entry.name && p.depot_mac == entry.mac && Path::new(&p.image).is_file()) {
             catalog.packages.push(p.clone());
             continue;
@@ -166,7 +175,19 @@ pub fn refresh_catalog() -> Result<Catalog> {
     Ok(catalog)
 }
 
+/// True when `name` is a bare file name: no directories, no `..`, not absolute.
+fn is_plain_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\\'])
+        && Path::new(name).file_name() == Some(std::ffi::OsStr::new(name))
+}
+
 fn fetch_package(entry: &depot::DepotEntry) -> Result<Package> {
+    if entry.mac.is_empty() {
+        return Err(Error::other("depository lists no checksum for this depot; refusing to use it for flashing"));
+    }
     let files = depot::fetch_and_unpack(entry)?;
     let get = |name: &str| files.iter().find(|(n, _)| n == name).map(|(_, b)| b.as_slice());
     let dfu: DfuJson = serde_json::from_slice(get("dfu.json").ok_or_else(|| Error::other("no dfu.json"))?)
@@ -185,9 +206,15 @@ fn fetch_package(entry: &depot::DepotEntry) -> Result<Package> {
             .and_then(|r| r.get("src").and_then(|s| s.as_str()).map(str::to_owned))
     };
     let image_name = resource(&content.binary_file_key.key).ok_or_else(|| Error::other("manifest names no firmware image"))?;
+    if !is_plain_file_name(&image_name) {
+        return Err(Error::other(format!("manifest names an unsafe firmware file name: {image_name:?}")));
+    }
     let image = get(&image_name).ok_or_else(|| Error::other(format!("{image_name} missing from the depot")))?;
     let digest = depot::sha256_hex(image);
-    if !content.binary_file_key.hash.is_empty() && !digest.eq_ignore_ascii_case(&content.binary_file_key.hash) {
+    if content.binary_file_key.hash.is_empty() {
+        return Err(Error::other("dfu.json carries no hash for the firmware image; refusing to use it for flashing"));
+    }
+    if !digest.eq_ignore_ascii_case(&content.binary_file_key.hash) {
         return Err(Error::other("firmware image hash does not match dfu.json"));
     }
     if image.len() % 16 != 0 || image.is_empty() {
@@ -205,7 +232,11 @@ fn fetch_package(entry: &depot::DepotEntry) -> Result<Package> {
     std::fs::write(&image_path, image).map_err(|e| Error::other(format!("could not write {}: {e}", image_path.display())))?;
     for (name, bytes) in &files {
         if name.ends_with(".json") || name.ends_with(".html") {
-            let p = pkg_dir.join(name.replace('/', "_"));
+            let flat = name.replace(['/', '\\'], "_");
+            if !is_plain_file_name(&flat) {
+                continue;
+            }
+            let p = pkg_dir.join(flat);
             let _ = std::fs::write(p, bytes);
         }
     }
@@ -561,6 +592,15 @@ pub fn index_by_product(catalog: &Catalog) -> HashMap<u16, Package> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_file_names_only() {
+        assert!(is_plain_file_name("fw.dfu"));
+        assert!(is_plain_file_name("g502_dfu"));
+        for bad in ["", ".", "..", "../x.dfu", "a/b.dfu", "/etc/x", "a\\b.dfu"] {
+            assert!(!is_plain_file_name(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn device_versions_map_to_ghub_notation() {

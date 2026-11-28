@@ -41,7 +41,7 @@ pub fn status() -> UdevRuleStatus {
     // /etc overrides /usr/lib for the same file name, so check it first.
     let found = [RULE_PATH, PACKAGED_RULE_PATH]
         .into_iter()
-        .find_map(|p| std::fs::read_to_string(p).ok().map(|s| (p, s)));
+        .find_map(|p| read_host_file(p).map(|s| (p, s)));
     UdevRuleStatus {
         installed: found.is_some(),
         current: found.as_ref().map(|(_, s)| normalise(s) == normalise(RULE)).unwrap_or(false),
@@ -49,6 +49,16 @@ pub fn status() -> UdevRuleStatus {
         can_install: crate::sandbox::host_has("pkexec"),
         path: found.as_ref().map(|(p, _)| p.to_string()).unwrap_or_else(|| RULE_PATH.into()),
     }
+}
+
+/// Reads a host file; inside a Flatpak the sandbox's /etc is not the host's,
+/// so it goes through `flatpak-spawn --host cat`.
+fn read_host_file(path: &str) -> Option<String> {
+    if crate::sandbox::in_flatpak() {
+        let out = crate::sandbox::host_command("cat", &[]).arg(path).output().ok()?;
+        return out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned());
+    }
+    std::fs::read_to_string(path).ok()
 }
 
 /// Everything that needs root, done in one authentication: install the rule,
@@ -62,11 +72,12 @@ pub fn install() -> Result<UdevRuleStatus> {
     // from inside a Flatpak sandbox (whose /tmp the host cannot see) too.
     let encoded = base64_encode(RULE.as_bytes());
     let script = format!(
-        "printf '%s' '{encoded}' | base64 -d > '{dst}' && chmod 0644 '{dst}' && rm -f '{stale}' && \
-         udevadm control --reload-rules && \
-         udevadm trigger --action=add --subsystem-match=hidraw && \
-         udevadm trigger --action=add --subsystem-match=misc --attr-match=name=uinput; \
-         true",
+        // The write steps must succeed; only the udevadm reload/trigger
+        // steps are allowed to fail (e.g. no udevd in a container).
+        "{{ printf '%s' '{encoded}' | base64 -d > '{dst}' && chmod 0644 '{dst}' && rm -f '{stale}'; }} || exit 1; \
+         udevadm control --reload-rules || true; \
+         udevadm trigger --action=add --subsystem-match=hidraw || true; \
+         udevadm trigger --action=add --subsystem-match=misc --attr-match=name=uinput || true",
         dst = RULE_PATH,
         stale = STALE_RULE_PATH,
     );
@@ -85,7 +96,7 @@ pub fn install() -> Result<UdevRuleStatus> {
         }
     }
     let s = status();
-    if !s.current && !crate::sandbox::in_flatpak() {
+    if !s.current {
         return Err(Error::other("the rule was written but does not read back as expected"));
     }
     Ok(s)

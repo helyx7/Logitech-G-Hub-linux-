@@ -403,6 +403,12 @@ impl Default for Config {
 pub struct Store {
     path: PathBuf,
     config: Mutex<Config>,
+    /// Held across clone + write + rename so concurrent saves cannot
+    /// interleave on the shared temp file or land out of order.
+    write_lock: Mutex<()>,
+    /// Set when the existing config could not be read (other than "not
+    /// found"); saving is refused so the unread file is never overwritten.
+    write_blocked: Option<String>,
 }
 
 impl Store {
@@ -410,6 +416,7 @@ impl Store {
     /// A corrupt file is kept aside rather than overwritten.
     pub fn load() -> Self {
         let path = config_path();
+        let mut write_blocked = None;
         let config = match fs::read_to_string(&path) {
             Ok(text) => match serde_json::from_str::<Config>(&text) {
                 Ok(cfg) => cfg,
@@ -419,13 +426,24 @@ impl Store {
                     Config::default()
                 }
             },
-            Err(_) => Config::default(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
+            Err(e) => {
+                log::error!("could not read config at {} ({e}); running on defaults and not saving over it", path.display());
+                write_blocked = Some(format!("could not read {} ({e}); not saving over it", path.display()));
+                Config::default()
+            }
         };
-        Store { path, config: Mutex::new(config) }
+        Store { path, config: Mutex::new(config), write_lock: Mutex::new(()), write_blocked }
     }
 
     pub fn get(&self) -> Config {
         self.config.lock().clone()
+    }
+
+    /// Reads the config in place, without the deep clone `get` makes. `f`
+    /// runs under the config lock: it must not call back into the store.
+    pub fn with<T>(&self, f: impl FnOnce(&Config) -> T) -> T {
+        f(&self.config.lock())
     }
 
     pub fn replace(&self, config: Config) -> Result<Config, Error> {
@@ -459,6 +477,10 @@ impl Store {
 
     /// Writes atomically — a truncated config on a crash would lose every profile.
     fn persist(&self) -> Result<(), Error> {
+        if let Some(why) = &self.write_blocked {
+            return Err(Error::other(why.clone()));
+        }
+        let _write = self.write_lock.lock();
         let cfg = self.config.lock().clone();
         let text = serde_json::to_string_pretty(&cfg)
             .map_err(|e| Error::other(format!("could not serialise config: {e}")))?;

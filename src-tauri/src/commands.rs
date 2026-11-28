@@ -52,6 +52,27 @@ impl DeviceListPayload {
     }
 }
 
+/// Full rescan, then tells the UI and the tray and re-applies every profile.
+/// Blocks on HID I/O for a while: call it from a blocking thread (see `rescan`).
+pub(crate) fn rescan_blocking(app: &AppHandle) -> DeviceListPayload {
+    let manager = app.state::<DeviceManager>();
+    let devices = manager.refresh();
+    let payload = DeviceListPayload::build(&manager, devices);
+    let _ = app.emit(EVENT_DEVICES, &payload);
+    crate::refresh_tray_menu(app);
+    crate::apply_all_profiles(app);
+    payload
+}
+
+/// `rescan_blocking` on a blocking thread, so async commands do not stall a
+/// tokio worker for the length of the scan.
+async fn rescan(app: &AppHandle) -> Result<DeviceListPayload> {
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || rescan_blocking(&app))
+        .await
+        .map_err(|e| Error::other(e.to_string()))
+}
+
 // ---------------------------------------------------------------------------
 // Devices
 // ---------------------------------------------------------------------------
@@ -68,15 +89,11 @@ pub async fn get_udev_rule_status() -> Result<crate::permissions::UdevRuleStatus
 /// Installs this build's udev rule through polkit (the desktop asks for the
 /// password), then rescans so devices that were root-only come up.
 #[tauri::command]
-pub async fn install_udev_rule(app: AppHandle, manager: State<'_, DeviceManager>) -> Result<crate::permissions::UdevRuleStatus> {
+pub async fn install_udev_rule(app: AppHandle) -> Result<crate::permissions::UdevRuleStatus> {
     let status = tauri::async_runtime::spawn_blocking(crate::permissions::install)
         .await
         .map_err(|e| Error::other(e.to_string()))??;
-    let devices = manager.refresh();
-    let payload = DeviceListPayload::build(&manager, devices);
-    let _ = app.emit(EVENT_DEVICES, &payload);
-    crate::refresh_tray_menu(&app);
-    crate::apply_all_profiles(&app);
+    rescan(&app).await?;
     Ok(status)
 }
 
@@ -136,11 +153,7 @@ pub async fn update_firmware(app: AppHandle, manager: State<'_, DeviceManager>, 
     .await
     .map_err(|e| Error::other(e.to_string()))?;
 
-    let devices = manager.refresh();
-    let payload = DeviceListPayload::build(&manager, devices);
-    let _ = app.emit(EVENT_DEVICES, &payload);
-    crate::refresh_tray_menu(&app);
-    crate::apply_all_profiles(&app);
+    rescan(&app).await?;
     match result {
         Ok(()) => {
             let fw = manager.snapshot(&device_id).map(|s| s.firmware).unwrap_or_default();
@@ -190,22 +203,24 @@ pub fn frontend_log(level: String, message: String) {
     }
 }
 
-/// Rescans the bus and returns everything we can talk to.
+/// Rescans the bus and returns everything we can talk to. With
+/// `refresh: false` it returns what the startup scan found instead (waiting
+/// for that scan to finish), without rescanning or re-applying profiles.
 #[tauri::command]
 pub async fn get_connected_devices(
     app: AppHandle,
     manager: State<'_, DeviceManager>,
     refresh: Option<bool>,
 ) -> Result<DeviceListPayload> {
-    let devices = if refresh.unwrap_or(true) {
-        manager.refresh()
-    } else {
-        manager.snapshots()
-    };
-    let payload = DeviceListPayload::build(&manager, devices);
-    let _ = app.emit(EVENT_DEVICES, &payload);
-    crate::refresh_tray_menu(&app);
-    crate::apply_all_profiles(&app);
+    if !refresh.unwrap_or(true) {
+        app.state::<crate::InitialScan>().wait().await;
+        let app2 = app.clone();
+        let devices = tauri::async_runtime::spawn_blocking(move || app2.state::<DeviceManager>().snapshots())
+            .await
+            .map_err(|e| Error::other(e.to_string()))?;
+        return Ok(DeviceListPayload::build(&manager, devices));
+    }
+    let payload = rescan(&app).await?;
     // Newly connected devices get their render fetched in the background.
     crate::spawn_artwork_fetch(app, payload.devices.clone());
     Ok(payload)

@@ -37,6 +37,8 @@ end
   let saved = $state(profile.script ?? "");
   let log = $state<string[]>([]);
   let running = $state(false);
+  /** Any profile's script running: the console can grow, so poll faster. */
+  let anyRunning = false;
   let onboardDevices = $state<string[]>([]);
   let busy = $state(false);
   let consoleEl = $state<HTMLPreElement | null>(null);
@@ -50,6 +52,7 @@ end
       const [l, s] = await Promise.all([api.getScriptLog(), api.getScriptStatus()]);
       const grew = l.length !== log.length;
       log = l;
+      anyRunning = s.running;
       running = s.running && s.profileId === profile.id;
       onboardDevices = s.onboardDevices ?? [];
       if (grew && consoleEl) consoleEl.scrollTop = consoleEl.scrollHeight;
@@ -59,9 +62,18 @@ end
   }
 
   onMount(() => {
-    refresh();
-    const timer = setInterval(refresh, 500);
-    return () => clearInterval(timer);
+    // 500 ms while a script runs (live console), 2 s otherwise.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let stopped = false;
+    const tick = async () => {
+      await refresh();
+      if (!stopped) timer = setTimeout(tick, anyRunning ? 500 : 2000);
+    };
+    tick();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
   });
 
   async function save(run: boolean) {

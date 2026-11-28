@@ -26,6 +26,9 @@ install=openghub-local.install
 _repo="$(cd "$startdir/../.." && pwd)"
 source=("openghub::git+file://${_repo}")
 sha256sums=('SKIP')
+# Cargo output lives outside makepkg's src/ dir so it survives between
+# updates: only the crates that changed are rebuilt (warm build).
+_target="${XDG_CACHE_HOME:-$HOME/.cache}/openghub-target"
 
 pkgver() {
     cd openghub
@@ -37,6 +40,11 @@ pkgver() {
 build() {
     cd openghub
     npm ci --no-audit --no-fund
+    export CARGO_TARGET_DIR="$_target"
+    # Faster release build for this local package only; upstream releases
+    # keep the full LTO profile from Cargo.toml.
+    export CARGO_PROFILE_RELEASE_LTO=thin
+    export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
     # `tauri build` (not plain cargo) turns on the custom-protocol feature, so
     # the app loads its bundled UI instead of the dev server.
     npx tauri build --no-bundle
@@ -44,12 +52,16 @@ build() {
 
 check() {
     cd openghub/src-tauri
+    # Same target dir and profile as build(), so only the test harness compiles.
+    export CARGO_TARGET_DIR="$_target"
+    export CARGO_PROFILE_RELEASE_LTO=thin
+    export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
     cargo test --release --lib
 }
 
 package() {
     cd openghub
-    install -Dm755 src-tauri/target/release/openghub "$pkgdir/usr/bin/openghub"
+    install -Dm755 "$_target/release/openghub" "$pkgdir/usr/bin/openghub"
     install -Dm644 packaging/70-openghub.rules "$pkgdir/usr/lib/udev/rules.d/70-openghub.rules"
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 

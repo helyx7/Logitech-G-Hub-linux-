@@ -40,6 +40,37 @@ use state::DeviceManager;
 /// wireless devices, so polling faster than this measurably costs battery.
 const MIN_POLL_SECONDS: u64 = 15;
 
+/// Set once the startup device scan (and the first profile apply) is done.
+#[derive(Default)]
+pub struct InitialScan(tokio::sync::Notify, std::sync::atomic::AtomicBool);
+
+impl InitialScan {
+    fn finish(&self) {
+        self.1.store(true, std::sync::atomic::Ordering::Release);
+        self.0.notify_waiters();
+    }
+
+    /// Returns once `finish` has run (at once if it already has).
+    pub async fn wait(&self) {
+        loop {
+            let notified = self.0.notified();
+            if self.1.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// Calls `InitialScan::finish` when dropped.
+struct InitialScanDone(tauri::AppHandle);
+
+impl Drop for InitialScanDone {
+    fn drop(&mut self) {
+        self.0.state::<InitialScan>().finish();
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -49,6 +80,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(DeviceManager::new())
+        .manage(InitialScan::default())
         .manage(Store::load())
         .manage(std::sync::Arc::new(apps::AppDatabase::new()))
         .manage(games::Library::default())
@@ -61,12 +93,6 @@ pub fn run() {
         .setup(|app| {
             let handle = app.handle().clone();
             app.manage(ScriptHost(spawn_script_host(handle.clone())));
-
-            // Initial scan so the dashboard has data before the first IPC call.
-            let manager = app.state::<DeviceManager>();
-            let devices = manager.refresh();
-            log::info!("found {} device(s) (demo: {})", devices.len(), manager.is_demo());
-            spawn_artwork_fetch(handle.clone(), devices);
 
             build_tray(app)?;
             // "Start minimised to tray", and always when launched by the
@@ -82,12 +108,24 @@ pub fn run() {
                     if by_autostart { "--minimized" } else { "Settings → Start minimised to tray" }
                 );
             }
-            apply_all_profiles(&handle);
-            lightsync::spawn(handle.clone());
-            spawn_button_pump(handle.clone());
-            spawn_wheel_telemetry(handle.clone());
-            spawn_battery_poller(handle.clone());
-            spawn_application_watcher(handle);
+            // Initial scan so the dashboard has data before the first IPC call.
+            // It runs off the main thread so the window (or the tray) shows
+            // without waiting on HID I/O; `get_connected_devices(false)` waits
+            // for it. The background loops start after the profiles are
+            // applied, in the same order as before.
+            tauri::async_runtime::spawn_blocking(move || {
+                // Opens the gate even if the scan panics, so the UI never hangs on it.
+                let done = InitialScanDone(handle.clone());
+                let payload = commands::rescan_blocking(&handle);
+                log::info!("found {} device(s) (demo: {})", payload.devices.len(), payload.demo);
+                spawn_artwork_fetch(handle.clone(), payload.devices);
+                drop(done);
+                lightsync::spawn(handle.clone());
+                spawn_button_pump(handle.clone());
+                spawn_wheel_telemetry(handle.clone());
+                spawn_battery_poller(handle.clone());
+                spawn_application_watcher(handle);
+            });
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -329,7 +367,7 @@ pub fn spawn_artwork_fetch(app: tauri::AppHandle, devices: Vec<state::DeviceSnap
     static TRIED: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
 
     tauri::async_runtime::spawn_blocking(move || {
-        if !app.state::<Store>().get().settings.auto_fetch_artwork {
+        if !app.state::<Store>().with(|c| c.settings.auto_fetch_artwork) {
             return;
         }
         let have_depot = depot::load_cache().is_ok();
@@ -400,41 +438,60 @@ fn spawn_application_watcher(app: tauri::AppHandle) {
         // `None` until the first check, so a game profile left active from
         // before (no game running now) is switched back on start as well.
         let mut last: Option<Option<String>> = None;
+        // Per-PID memory of what /proc said, so each tick only reads new processes.
+        let mut cache = apps::ProcessCache::default();
         loop {
             tokio::time::sleep(Duration::from_secs(3)).await;
-            let current = db.detect_running();
+            // Walking /proc is blocking file I/O: keep it off the async workers.
+            let mut c = std::mem::take(&mut cache);
+            let db2 = db.clone();
+            let current = match tauri::async_runtime::spawn_blocking(move || {
+                let r = db2.detect_running_cached(&mut c);
+                (r, c)
+            })
+            .await
+            {
+                Ok((r, c)) => {
+                    cache = c;
+                    r
+                }
+                Err(e) => {
+                    log::warn!("game detection task failed: {e}");
+                    continue;
+                }
+            };
             if last.as_ref() == Some(&current) {
                 continue;
             }
             last = Some(current.clone());
             let _ = app.emit(commands::EVENT_ACTIVE_APPLICATION, &current);
 
-            // Switch profiles to match, if the user has that on.
+            // Switch profiles to match, if the user has that on. Read in
+            // place (no config clone); only the chosen id and name come out.
             let store = app.state::<Store>();
-            let cfg = store.get();
-            if !cfg.settings.auto_switch_profiles {
-                continue;
-            }
-            let persistent = cfg.settings.persistent_profile.as_str();
-            let target = match &current {
-                Some(id) => cfg
-                    .settings
-                    .active_profile_per_app
-                    .get(id)
-                    .and_then(|pid| cfg.profiles.iter().find(|p| &p.id == pid && !p.disabled))
-                    .or_else(|| cfg.profiles.iter().find(|p| !p.disabled && p.application_id.as_deref() == Some(id)))
-                    // A disabled game behaves as if it were not running.
-                    .or_else(|| cfg.profiles.iter().find(|p| p.id == persistent)),
-                None => cfg.profiles.iter().find(|p| p.id == persistent),
-            };
-            if let Some(profile) = target {
-                if profile.id != cfg.active_profile {
-                    log::info!("switching to profile '{}'", profile.name);
-                    let id = profile.id.clone();
-                    let _ = store.update(|c| c.active_profile = id);
-                    let _ = app.emit(commands::EVENT_CONFIG_CHANGED, store.get());
-                    apply_all_profiles(&app);
+            let switch_to = store.with(|cfg| {
+                if !cfg.settings.auto_switch_profiles {
+                    return None;
                 }
+                let persistent = cfg.settings.persistent_profile.as_str();
+                let target = match &current {
+                    Some(id) => cfg
+                        .settings
+                        .active_profile_per_app
+                        .get(id)
+                        .and_then(|pid| cfg.profiles.iter().find(|p| &p.id == pid && !p.disabled))
+                        .or_else(|| cfg.profiles.iter().find(|p| !p.disabled && p.application_id.as_deref() == Some(id)))
+                        // A disabled game behaves as if it were not running.
+                        .or_else(|| cfg.profiles.iter().find(|p| p.id == persistent)),
+                    None => cfg.profiles.iter().find(|p| p.id == persistent),
+                };
+                target.filter(|p| p.id != cfg.active_profile).map(|p| (p.id.clone(), p.name.clone()))
+            });
+            if let Some((id, name)) = switch_to {
+                log::info!("switching to profile '{name}'");
+                let _ = store.update(|c| c.active_profile = id);
+                let _ = app.emit(commands::EVENT_CONFIG_CHANGED, store.get());
+                apply_all_profiles(&app);
             }
         }
     });
@@ -534,6 +591,8 @@ fn spawn_button_pump(app: tauri::AppHandle) {
     std::thread::Builder::new()
         .name("button-pump".into())
         .spawn(move || loop {
+            // Parked while no device has software-mode assignments.
+            app.state::<DeviceManager>().wait_for_plans();
             std::thread::sleep(Duration::from_millis(4));
             // A panic here would silently kill every assignment; keep pumping.
             let tick = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -769,7 +828,7 @@ pub fn apply_all_profiles(app: &tauri::AppHandle) {
     apply_device_settings(app, None);
     apply_assignment_profiles(app);
     apply_lighting_profiles(app);
-    for id in app.state::<Store>().get().settings.onboard_mode_devices.clone() {
+    for id in app.state::<Store>().with(|c| c.settings.onboard_mode_devices.clone()) {
         write_profile_to_device(app, &id);
     }
     apply_profile_script(app);
@@ -1153,9 +1212,21 @@ fn spawn_wheel_telemetry(app: tauri::AppHandle) {
         .spawn(move || {
             let mut last: std::collections::HashMap<String, wheel::WheelState> = Default::default();
             loop {
-                std::thread::sleep(Duration::from_millis(33));
                 let manager = app.state::<DeviceManager>();
-                for id in manager.wheel_ids() {
+                let ids = manager.wheel_ids();
+                // No wheel, or the window is hidden (nobody sees the gauges):
+                // look again in a second instead of 30 times a second. Readers
+                // that need fresh state (calibration, the pump) poll themselves.
+                let visible = app
+                    .get_webview_window("main")
+                    .and_then(|w| w.is_visible().ok())
+                    .unwrap_or(true);
+                if ids.is_empty() || !visible {
+                    std::thread::sleep(Duration::from_secs(1));
+                    continue;
+                }
+                std::thread::sleep(Duration::from_millis(33));
+                for id in ids {
                     let Ok(state) = manager.wheel_state(&id) else { continue };
                     if last.get(&id) == Some(&state) {
                         continue;
@@ -1180,7 +1251,7 @@ fn spawn_battery_poller(app: tauri::AppHandle) {
         loop {
             let interval = {
                 let store = app.state::<Store>();
-                let secs = store.get().settings.battery_poll_seconds;
+                let secs = store.with(|c| c.settings.battery_poll_seconds);
                 Duration::from_secs(secs.max(MIN_POLL_SECONDS))
             };
             tokio::time::sleep(interval).await;

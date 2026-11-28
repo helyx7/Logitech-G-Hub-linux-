@@ -659,12 +659,24 @@ pub fn write_dpi_table(
 
 /// Restores one sector verbatim from a backup file.
 pub fn restore_sector(h: &mut Handle, sector: u16, hex: &str) -> Result<()> {
-    let bytes: std::result::Result<Vec<u8>, _> = (0..hex.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
-        .collect();
-    let bytes = bytes.map_err(|_| Error::other("backup sector is not valid hex"))?;
+    let bytes = decode_hex(hex)?;
     write_sector(h, sector, &bytes)
+}
+
+/// Decodes a backup sector's hex string; rejects odd lengths and non-hex
+/// characters instead of panicking on them.
+pub fn decode_hex(hex: &str) -> Result<Vec<u8>> {
+    let raw = hex.as_bytes();
+    if raw.len() % 2 != 0 {
+        return Err(Error::other("backup sector is not valid hex (odd length)"));
+    }
+    let nibble = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    raw.chunks_exact(2)
+        .map(|p| match (nibble(p[0]), nibble(p[1])) {
+            (Some(hi), Some(lo)) => Ok(hi << 4 | lo),
+            _ => Err(Error::other("backup sector is not valid hex")),
+        })
+        .collect()
 }
 
 /// A full copy of every sector, for backup before any write.
@@ -702,6 +714,15 @@ pub fn backup(h: &mut Handle, device: &str, product_id: u16) -> Result<MemoryBac
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_hex_rejects_bad_input() {
+        assert_eq!(decode_hex("00ff7A").unwrap(), vec![0x00, 0xff, 0x7a]);
+        assert!(decode_hex("abc").is_err());
+        assert!(decode_hex("zz").is_err());
+        assert!(decode_hex("\u{e9}a").is_err());
+        assert!(decode_hex("+1").is_err());
+    }
 
     #[test]
     fn crc_matches_what_the_device_stores() {
