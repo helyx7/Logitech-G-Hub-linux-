@@ -32,11 +32,11 @@
 > **About this repository.** This is helyx7's copy of [Slyvan25/OpenGHub](https://github.com/Slyvan25/OpenGHub), kept with its full history and MIT licence. All credit for the code goes to the original author, Silvan Paul. OpenGHub is not affiliated with or endorsed by Logitech.
 >
 > Changes in this copy:
-> - **Bluetooth works**: devices connected straight over Bluetooth are found and shown as Bluetooth (tested with an MX Keys S).
-> - **Device pictures download on their own** from Logitech's site, no G HUB install needed.
-> - **One-command updates**: `logitech update` pulls, merges the original project, rebuilds and reinstalls.
-> - **Fast startup**: the device scan finishes in under 0.5 s and the window opens from cache while it runs.
-> - A fixed Arch package and a step-by-step [beginner guide](docs/GUIDE.md).
+> - **Bluetooth & MX series support**: **MX Keys S** (`0xB378`, Bluetooth) — backlight with 15-min timeout + keep-alive, Fn-lock, Easy-Switch, `0x1B04` key remaps; **MX Master 4** (`0xB042`, Logi Bolt receiver / Bluetooth) — SmartShift, Hi-Res & Thumb wheel, Haptic Sense, Easy-Switch, `0x1B04` button remaps.
+> - **Settings persist after close & reboot**: on-board flash sync on exit for `0x8100` devices (G502 X PLUS, G502 LIGHTSPEED) + headless `openghub --daemon` systemd user service (`logitech daemon enable`) with wake re-apply (`0x1D4B`) for MX devices.
+> - **Fast startup & fluid UI**: instant boot from cached devices, <0.5 s parallel HID discovery, non-blocking IPC, and studio lighting/callout polish.
+> - **Automatic front & side renders**: downloads official Logitech CDN renders (`logitech images`) for G502 X PLUS, MX Master 4, MX Keys S, MX Master 3S, G Pro X Superlight 2, and G915 with measured button callouts.
+> - **One-command updates**: `logitech update` pulls, merges upstream, rebuilds, reinstalls, and restarts the daemon; fixed Arch package + [beginner guide](docs/GUIDE.md).
 
 OpenGHub talks to Logitech peripherals directly over **HID++ 2.0** through `hidraw`, the way G HUB does on Windows — so the things the device itself supports work exactly as they do there, and the things G HUB does in software are done here in userspace. Built with Tauri 2, Svelte 5 and Rust.
 
@@ -53,7 +53,7 @@ OpenGHub talks to Logitech peripherals directly over **HID++ 2.0** through `hidr
 | openSUSE | [Official `.rpm` (untested)](#opensuse), or Flatpak / AppImage | No | Install the newer file |
 | Any other distribution | [Flatpak](#flatpak-any-distribution) or [AppImage](#appimage-any-distribution) | No | Download the newer file |
 
-"This copy's fixes" means the Bluetooth and device-picture changes listed above. The official packages come from the [original project's latest release](https://github.com/Slyvan25/OpenGHub/releases/latest) (v0.1.4 at the time of writing).
+"This copy's fixes" means the MX series, persistence daemon, fast startup, front/side renders, and one-command update changes listed above. The official packages come from the [original project's latest release](https://github.com/Slyvan25/OpenGHub/releases/latest) (v0.1.4 at the time of writing).
 
 After any install, do the [one-time device access setup](#one-time-setup-device-access): on most installs that is only "unplug and replug your device".
 
@@ -70,7 +70,9 @@ sudo pacman -S --needed git base-devel rust nodejs npm      # build tools, one t
 git clone https://github.com/helyx7/Logitech-G-Hub-linux-.git ~/work/Logitech-G-Hub-linux-
 mkdir -p ~/.local/bin
 ln -sf ~/work/Logitech-G-Hub-linux-/scripts/logitech ~/.local/bin/logitech
-logitech update    # builds and installs (asks for your password)
+logitech update          # builds and installs (asks for your password)
+logitech images          # optional: download front/side renders for connected devices
+logitech daemon enable   # optional: keep settings & remaps active after close/reboot
 ```
 
 The first build takes a few minutes. Then unplug and replug your device (or its receiver). Open the app: search **logitech** in your app launcher, or type `logitech`.
@@ -465,8 +467,8 @@ Developed against:
 
 - **G502 LIGHTSPEED** — mouse features, on-board memory, lighting, macros, scripting.
 - **G502 X PLUS** (`0x4099`) — front and side renders, and on-board memory flash-sync when the app exits.
-- **MX Master 4** (`0xB042`, Bluetooth) — SmartShift, Hi-Res scroll and thumb wheel, haptics, Easy-Switch between hosts, remappable controls (`0x1B04`), front and side renders.
-- **MX Keys S** (`0xB378`, Bluetooth) — backlight with its 15-minute auto-off timeout (kept alive while the app runs), Fn-lock, Easy-Switch, remappable controls (`0x1B04`).
+- **MX Master 4** (`0xB042`, Logi Bolt receiver / Bluetooth) — SmartShift, Hi-Res scroll and thumb wheel, haptics, Easy-Switch between hosts, remappable controls (`0x1B04`), front and side renders.
+- **MX Keys S** (`0xB378`, Bluetooth) — backlight with its 15-minute auto-off timeout (kept alive by the app or background daemon), Fn-lock, Easy-Switch, remappable controls (`0x1B04`).
 - **G923 Racing Wheel** — PS4/PC edition: force feedback, TrueForce, shifter, pedals, gamepad mode.
 
 Any other HID++ 2.0 device should work for the features it exposes — the app reads the device's own feature list and adapts. If yours doesn't, open an issue with the output of *Device settings → HID++ features*.
