@@ -11,7 +11,9 @@
   import DeviceWorkspace from "$lib/components/DeviceWorkspace.svelte";
   import Icon from "$lib/components/Icon.svelte";
   import RegionPicker from "$lib/components/RegionPicker.svelte";
+  import Segmented from "$lib/components/Segmented.svelte";
   import Slider from "$lib/components/Slider.svelte";
+  import Toggle from "$lib/components/Toggle.svelte";
   import KeyboardMap from "$lib/components/KeyboardMap.svelte";
   import { G915_IDS, G915_KEYS, G915_SIZE, type Key } from "$lib/keyboards/g915";
   import { artworkIds, batteryIcon, batteryLabel } from "$lib/device-ui";
@@ -19,7 +21,7 @@
   import { configStore } from "$lib/stores/config.svelte";
   import { deviceStore } from "$lib/stores/devices.svelte";
   import { ui } from "$lib/stores/ui.svelte";
-  import type { Animation, Device, LightEffectName, LightingSettings, SoftwareEffect, ZoneInfo } from "$lib/types";
+  import type { Animation, Device, DeviceSettings, LightEffectName, LightingSettings, SoftwareEffect, ZoneInfo } from "$lib/types";
   import type { ZoneSpot } from "$lib/zones";
 
   interface Props {
@@ -311,8 +313,53 @@
     }),
   );
 
+  const backlightOnly = $derived(!!device.capabilities.backlight && !device.capabilities.lighting);
+  const BACKLIGHT_TIMEOUTS = [1, 2, 5, 10, 15, 30, 60];
+  const KEEP_ALIVE_OPTIONS = [0, 5, 10, 15, 30, 60];
+  let bl = $state<DeviceSettings>({
+    autoSleepMin: 0,
+    inactivityLightingMin: 0,
+    lowBatteryMode: false,
+    lowBatteryThreshold: 15,
+    lowBatteryBrightness: 20,
+    leftHanded: false,
+    backlightEnabled: true,
+    backlightLevel: 4,
+    backlightMode: "auto",
+    backlightTimeoutMin: 15,
+    keepAliveMin: 15,
+    fnInversion: false,
+  });
+  let blLoadedFor = $state<string | null>(null);
+  const blActive = $derived((bl.backlightEnabled ?? true) && (bl.backlightMode ?? "auto") !== "off");
+  const blGlowOpacity = $derived(blActive ? Math.max(0.06, ((bl.backlightLevel ?? 4) / 7) * 0.5) : 0);
+
   $effect(() => {
     const id = device.id;
+    if (!backlightOnly || blLoadedFor === id) return;
+    blLoadedFor = id;
+    untrack(() => {
+      api.getDeviceSettings(id).then((s) => (bl = { ...bl, ...s })).catch(() => {});
+    });
+  });
+
+  async function saveBacklight(patch: Partial<DeviceSettings>) {
+    const prev = bl;
+    bl = { ...bl, ...patch };
+    try {
+      bl = { ...bl, ...(await api.setDeviceSettings(device.id, bl)) };
+    } catch (e) {
+      bl = prev;
+      ui.toast(api.errorMessage(e), "error", 5000);
+    }
+  }
+
+  $effect(() => {
+    const id = device.id;
+    if (backlightOnly) {
+      loading = false;
+      return;
+    }
     // Per profile too: switching profiles with this page open must show the
     // new profile's settings, or the next edit saves the old ones into it.
     const key = `${configStore.activeProfileId}:${id}`;
@@ -551,6 +598,104 @@
   }
 </script>
 
+{#if backlightOnly}
+  <DeviceWorkspace title="Backlight &amp; Power">
+    {#snippet panel()}
+      <div class="bl-card">
+        <Toggle
+          checked={bl.backlightEnabled ?? true}
+          label="Backlight enabled"
+          onchange={(checked) => saveBacklight({ backlightEnabled: checked })}
+        />
+
+        <div class="field">
+          <span class="label">Mode</span>
+          <Segmented
+            value={bl.backlightMode ?? "auto"}
+            options={[
+              { value: "auto", label: "Auto" },
+              { value: "manual", label: "Manual" },
+              { value: "alwaysOn", label: "Always on" },
+              { value: "off", label: "Off" },
+            ]}
+            onselect={(value) => saveBacklight({ backlightMode: value as DeviceSettings["backlightMode"] })}
+          />
+        </div>
+
+        <Slider
+          value={bl.backlightLevel ?? 4}
+          min={0}
+          max={7}
+          label="Brightness"
+          suffix="/7"
+          disabled={!blActive}
+          oninput={(v) => (bl = { ...bl, backlightLevel: v })}
+          onchange={(v) => saveBacklight({ backlightLevel: v })}
+        />
+      </div>
+
+      <div class="bl-card">
+        <div class="field">
+          <span class="label">Backlight timeout</span>
+          <div class="select">
+            <select
+              value={bl.backlightTimeoutMin ?? 15}
+              onchange={(e) => saveBacklight({ backlightTimeoutMin: Number(e.currentTarget.value) })}
+            >
+              {#each BACKLIGHT_TIMEOUTS as m (m)}
+                <option value={m}>{m} min</option>
+              {/each}
+            </select>
+            <Icon name="chevronDown" size={14} />
+          </div>
+        </div>
+
+        <div class="field">
+          <span class="label">Keep awake (prevents 5-min sleep)</span>
+          <div class="select">
+            <select
+              value={bl.keepAliveMin ?? 15}
+              onchange={(e) => saveBacklight({ keepAliveMin: Number(e.currentTarget.value) })}
+            >
+              {#each KEEP_ALIVE_OPTIONS as m (m)}
+                <option value={m}>{m === 0 ? "Off" : `${m} min`}</option>
+              {/each}
+            </select>
+            <Icon name="chevronDown" size={14} />
+          </div>
+        </div>
+
+        {#if device.capabilities.fnInversion}
+          <Toggle
+            checked={bl.fnInversion ?? false}
+            label="Fn-Lock"
+            description="F1–F12 work without holding Fn"
+            onchange={(checked) => saveBacklight({ fnInversion: checked })}
+          />
+        {/if}
+      </div>
+    {/snippet}
+
+    {#snippet stage()}
+      <div class="bl-stage">
+        <div class="bl-glow" style="opacity: {blGlowOpacity}"></div>
+        <div class="bl-art">
+          <DeviceArt kind={device.kind} productIds={artworkIds(device)} class="render tight" />
+        </div>
+      </div>
+    {/snippet}
+
+    {#snippet stageFooter()}
+      <div class="bl-status">
+        <span>{blActive ? `Brightness ${bl.backlightLevel ?? 4}/7` : "Backlight off"}</span>
+        <span class="sep">·</span>
+        <span>Timeout {bl.backlightTimeoutMin ?? 15} min</span>
+        <span class="sep">·</span>
+        <span>Keep awake {(bl.keepAliveMin ?? 15) === 0 ? "off" : `${bl.keepAliveMin ?? 15} min`}</span>
+      </div>
+    {/snippet}
+  </DeviceWorkspace>
+{:else}
 <DeviceWorkspace title="LIGHTSYNC">
   {#snippet panel()}
     <ProfileLock deviceId={device.id} feature="lighting" />
@@ -885,8 +1030,67 @@
     {/if}
   {/snippet}
 </DeviceWorkspace>
+{/if}
 
 <style>
+  .bl-card {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    padding: 14px;
+    border-radius: var(--radius);
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+  }
+
+  .bl-stage {
+    position: relative;
+    display: grid;
+    place-items: center;
+    width: 100%;
+    height: 100%;
+    min-height: 300px;
+  }
+
+  .bl-glow {
+    position: absolute;
+    width: min(82%, 820px);
+    height: 46%;
+    border-radius: 50%;
+    background: radial-gradient(ellipse at center, rgba(255, 246, 224, 0.92), rgba(255, 232, 195, 0.25) 55%, transparent 78%);
+    filter: blur(28px);
+    pointer-events: none;
+    transition: opacity 180ms var(--ease);
+  }
+
+  .bl-art {
+    position: relative;
+    width: min(88%, 880px);
+    aspect-ratio: 2 / 1;
+  }
+
+  .bl-art :global(.render) {
+    position: absolute;
+    inset: 0;
+  }
+
+  .bl-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    padding: 7px 16px;
+    border-radius: var(--radius-pill);
+    border: 1px solid var(--line);
+    background: rgba(18, 20, 26, 0.85);
+    backdrop-filter: blur(8px);
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-dim);
+  }
+
+  .bl-status .sep {
+    color: var(--text-dimmer);
+  }
   .freestyle {
     width: min(100%, 980px);
     margin: auto;

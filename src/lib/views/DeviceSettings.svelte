@@ -3,6 +3,8 @@
   import * as api from "$lib/api";
   import Icon from "$lib/components/Icon.svelte";
   import Segmented from "$lib/components/Segmented.svelte";
+  import Slider from "$lib/components/Slider.svelte";
+  import Toggle from "$lib/components/Toggle.svelte";
   import { batteryLabel, connectionLabel } from "$lib/device-ui";
   import { configStore } from "$lib/stores/config.svelte";
   import { deviceStore } from "$lib/stores/devices.svelte";
@@ -468,10 +470,11 @@
   {#if device.capabilities.battery && device.capabilities.lighting}
     <section class="card panel">
       <h2 class="section-title">Low battery mode</h2>
-      <label class="check">
-        <input type="checkbox" checked={ds.lowBatteryMode} onchange={(e) => saveDs({ lowBatteryMode: e.currentTarget.checked })} />
-        <span>Dim the lighting when the battery runs low</span>
-      </label>
+      <Toggle
+        checked={ds.lowBatteryMode}
+        label="Dim the lighting when the battery runs low"
+        onchange={(checked) => saveDs({ lowBatteryMode: checked })}
+      />
       <div class="field-row">
         <span class="field-label">Below</span>
         <div class="select">
@@ -500,10 +503,12 @@
   {#if device.kind === "mouse"}
     <section class="card panel">
       <h2 class="section-title">Button layout</h2>
-      <label class="check">
-        <input type="checkbox" checked={ds.leftHanded} onchange={(e) => saveDs({ leftHanded: e.currentTarget.checked })} />
-        <span>Left-handed: swap primary and secondary click</span>
-      </label>
+      <Toggle
+        checked={ds.leftHanded}
+        label="Left-handed"
+        description="Swap primary and secondary click"
+        onchange={(checked) => saveDs({ leftHanded: checked })}
+      />
     </section>
   {/if}
 
@@ -517,14 +522,12 @@
         (software effects, live assignments). Currently
         <strong>{device.onboardMode ? "on" : "off"}</strong>.
       </p>
-      <label class="check">
-        <input
-          type="checkbox"
-          checked={device.onboardMode === true}
-          onchange={(e) => toggleOnboardMode(e.currentTarget.checked)}
-        />
-        <span>Store the active profile on the device (on-board memory mode)</span>
-      </label>
+      <Toggle
+        checked={device.onboardMode === true}
+        label="Store the active profile on the device"
+        description="Enables on-board memory mode"
+        onchange={(checked) => toggleOnboardMode(checked)}
+      />
     </section>
 
     <section class="card panel">
@@ -601,40 +604,44 @@
         receives the effects games upload and drives the real wheel. No kernel module needed.
         Status: <strong>{device.wheel?.driverRunning ? "running" : "stopped"}</strong>.
       </p>
-      <label class="check">
-        <input
-          type="checkbox"
-          checked={configStore.settings.wheelDriver ?? true}
-          onchange={(e) => toggleDriver(e.currentTarget.checked)}
-        />
-        <span>Enable the force-feedback driver</span>
-      </label>
+      <Toggle
+        checked={configStore.settings.wheelDriver ?? true}
+        label="Enable the force-feedback driver"
+        onchange={(checked) => toggleDriver(checked)}
+      />
     </section>
   {/if}
 
   {#if caps.backlight}
     <section class="card panel">
       <h2 class="section-title">Backlight &amp; timeout</h2>
-      <label class="check">
-        <input type="checkbox" checked={ds.backlightEnabled ?? true} onchange={(e) => saveDs({ backlightEnabled: e.currentTarget.checked })} />
-        <span>Backlight enabled</span>
-      </label>
-      <label class="field-row">
+      <Toggle
+        checked={ds.backlightEnabled ?? true}
+        label="Backlight enabled"
+        onchange={(checked) => saveDs({ backlightEnabled: checked })}
+      />
+      <div class="field-col">
         <span class="field-label">Mode</span>
-        <span class="select">
-          <select value={ds.backlightMode ?? "auto"} onchange={(e) => saveDs({ backlightMode: e.currentTarget.value as DeviceSettings["backlightMode"] })}>
-            <option value="auto">Automatic</option>
-            <option value="manual">Manual</option>
-            <option value="alwaysOn">Always on</option>
-            <option value="off">Off</option>
-          </select>
-          <Icon name="chevronDown" size={14} />
-        </span>
-      </label>
-      <label class="field-row">
-        <span class="field-label">Brightness: {ds.backlightLevel ?? 4}</span>
-        <input type="range" min="0" max="7" value={ds.backlightLevel ?? 4} onchange={(e) => saveDs({ backlightLevel: Number(e.currentTarget.value) })} />
-      </label>
+        <Segmented
+          value={ds.backlightMode ?? "auto"}
+          options={[
+            { value: "auto", label: "Auto" },
+            { value: "manual", label: "Manual" },
+            { value: "alwaysOn", label: "Always on" },
+            { value: "off", label: "Off" },
+          ]}
+          onselect={(value) => saveDs({ backlightMode: value as DeviceSettings["backlightMode"] })}
+        />
+      </div>
+      <Slider
+        value={ds.backlightLevel ?? 4}
+        min={0}
+        max={7}
+        label="Brightness"
+        suffix="/7"
+        disabled={!(ds.backlightEnabled ?? true) || (ds.backlightMode ?? "auto") === "off"}
+        onchange={(value) => saveDs({ backlightLevel: value })}
+      />
       <label class="field-row">
         <span class="field-label">Backlight timeout</span>
         <span class="select">
@@ -663,10 +670,12 @@
   {#if caps.fnInversion}
     <section class="card panel">
       <h2 class="section-title">Keyboard options</h2>
-      <label class="check">
-        <input type="checkbox" checked={ds.fnInversion ?? false} onchange={(e) => saveDs({ fnInversion: e.currentTarget.checked })} />
-        <span>Fn-Lock: F1–F12 work without holding Fn</span>
-      </label>
+      <Toggle
+        checked={ds.fnInversion ?? false}
+        label="Fn-Lock"
+        description="F1–F12 work without holding Fn"
+        onchange={(checked) => saveDs({ fnInversion: checked })}
+      />
     </section>
   {/if}
 
@@ -674,50 +683,66 @@
     <section class="card panel">
       <h2 class="section-title">Mouse options</h2>
       {#if caps.smartShift}
-      <label class="field-row">
-        <span class="field-label">Wheel mode</span>
-        <span class="select">
-          <select value={ds.smartShiftWheelMode ?? "ratchet"} onchange={(e) => saveDs({ smartShiftWheelMode: e.currentTarget.value as DeviceSettings["smartShiftWheelMode"] })}>
-            <option value="ratchet">Ratchet</option>
-            <option value="freespin">Free spin</option>
-          </select>
-          <Icon name="chevronDown" size={14} />
-        </span>
-      </label>
-      <label class="check">
-        <input type="checkbox" checked={ds.smartShiftActive ?? true} onchange={(e) => saveDs({ smartShiftActive: e.currentTarget.checked })} />
-        <span>SmartShift: free-spin automatically on fast scrolls</span>
-      </label>
-      <label class="field-row">
-        <span class="field-label">SmartShift threshold: {ds.smartShiftThreshold ?? 10}</span>
-        <input type="range" min="1" max="50" value={ds.smartShiftThreshold ?? 10} onchange={(e) => saveDs({ smartShiftThreshold: Number(e.currentTarget.value) })} />
-      </label>
+        <div class="field-col">
+          <span class="field-label">Wheel mode</span>
+          <Segmented
+            value={ds.smartShiftWheelMode ?? "ratchet"}
+            options={[
+              { value: "ratchet", label: "Ratchet" },
+              { value: "freespin", label: "Free spin" },
+            ]}
+            onselect={(value) => saveDs({ smartShiftWheelMode: value as DeviceSettings["smartShiftWheelMode"] })}
+          />
+        </div>
+        <Toggle
+          checked={ds.smartShiftActive ?? true}
+          label="SmartShift"
+          description="Switch to free-spin automatically on fast scrolls"
+          onchange={(checked) => saveDs({ smartShiftActive: checked })}
+        />
+        <Slider
+          value={ds.smartShiftThreshold ?? 10}
+          min={1}
+          max={50}
+          label="SmartShift threshold"
+          disabled={!(ds.smartShiftActive ?? true)}
+          onchange={(value) => saveDs({ smartShiftThreshold: value })}
+        />
       {/if}
       {#if caps.hiresWheel}
-      <label class="check">
-        <input type="checkbox" checked={ds.hiresWheel ?? true} onchange={(e) => saveDs({ hiresWheel: e.currentTarget.checked })} />
-        <span>Hi-Res smooth scrolling</span>
-      </label>
-      <label class="check">
-        <input type="checkbox" checked={ds.invertScroll ?? false} onchange={(e) => saveDs({ invertScroll: e.currentTarget.checked })} />
-        <span>Invert vertical scrolling</span>
-      </label>
+        <Toggle
+          checked={ds.hiresWheel ?? true}
+          label="Hi-Res smooth scrolling"
+          onchange={(checked) => saveDs({ hiresWheel: checked })}
+        />
+        <Toggle
+          checked={ds.invertScroll ?? false}
+          label="Invert vertical scrolling"
+          onchange={(checked) => saveDs({ invertScroll: checked })}
+        />
       {/if}
       {#if caps.thumbWheel}
-      <label class="check">
-        <input type="checkbox" checked={ds.thumbWheelInvert ?? false} onchange={(e) => saveDs({ thumbWheelInvert: e.currentTarget.checked })} />
-        <span>Invert thumb wheel</span>
-      </label>
+        <Toggle
+          checked={ds.thumbWheelInvert ?? false}
+          label="Invert thumb wheel"
+          onchange={(checked) => saveDs({ thumbWheelInvert: checked })}
+        />
       {/if}
       {#if caps.haptic}
-      <label class="check">
-        <input type="checkbox" checked={ds.hapticEnabled ?? true} onchange={(e) => saveDs({ hapticEnabled: e.currentTarget.checked })} />
-        <span>Haptic Sense feedback</span>
-      </label>
-      <label class="field-row">
-        <span class="field-label">Haptic intensity: {ds.hapticLevel ?? 60}%</span>
-        <input type="range" min="0" max="100" value={ds.hapticLevel ?? 60} onchange={(e) => saveDs({ hapticLevel: Number(e.currentTarget.value) })} />
-      </label>
+        <Toggle
+          checked={ds.hapticEnabled ?? true}
+          label="Haptic Sense feedback"
+          onchange={(checked) => saveDs({ hapticEnabled: checked })}
+        />
+        <Slider
+          value={ds.hapticLevel ?? 60}
+          min={0}
+          max={100}
+          label="Haptic intensity"
+          suffix="%"
+          disabled={!(ds.hapticEnabled ?? true)}
+          onchange={(value) => saveDs({ hapticLevel: value })}
+        />
       {/if}
     </section>
   {/if}
@@ -751,10 +776,11 @@
       {/if}
     </p>
     {#if daemon}
-      <label class="check">
-        <input type="checkbox" checked={daemon.serviceEnabled} onchange={(e) => toggleDaemon(e.currentTarget.checked)} />
-        <span>Run the background service at login</span>
-      </label>
+      <Toggle
+        checked={daemon.serviceEnabled}
+        label="Run the background service at login"
+        onchange={(checked) => toggleDaemon(checked)}
+      />
       <p class="none">Status: <strong>{daemon.running ? "running" : "stopped"}</strong></p>
     {:else}
       <p class="none">Service status unavailable.</p>
@@ -867,10 +893,6 @@
     gap: 12px;
   }
 
-  .field-row input[type="range"] {
-    accent-color: var(--accent);
-  }
-
   .field-label {
     font-size: 12px;
     color: var(--text-dim);
@@ -887,7 +909,7 @@
     appearance: none;
     height: 32px;
     padding: 0 30px 0 12px;
-    border: none;
+    border: 1px solid var(--line);
     border-radius: 6px;
     background: var(--surface-3);
     font-family: var(--font);
@@ -927,20 +949,6 @@
 
   .cal:disabled {
     opacity: 0.6;
-  }
-
-  .check {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    font-size: 12px;
-    cursor: pointer;
-  }
-
-  .check input {
-    width: 14px;
-    height: 14px;
-    accent-color: var(--accent);
   }
 
   .scrim {
@@ -1069,6 +1077,13 @@
     flex-direction: column;
     gap: 14px;
     padding: 20px 22px 22px;
+    border: 1px solid var(--line);
+  }
+
+  .field-col {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
   }
 
   .wide {

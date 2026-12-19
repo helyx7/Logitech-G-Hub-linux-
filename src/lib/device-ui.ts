@@ -121,8 +121,12 @@ export function tabsFor(device: Device): { id: TabId; label: string; icon: IconN
   if (device.kind === "mouse" || device.kind === "keyboard") {
     tabs.push({ id: "assignments", label: "Assignments", icon: "assignments" });
   }
-  if (device.capabilities.lighting) {
-    tabs.push({ id: "lighting", label: "LIGHTSYNC", icon: "lightsync" });
+  if (device.capabilities.lighting || device.capabilities.backlight) {
+    tabs.push({
+      id: "lighting",
+      label: device.capabilities.lighting ? "LIGHTSYNC" : "Backlight",
+      icon: "lightsync",
+    });
   }
   if (device.kind === "keyboard" && device.capabilities.gameMode) {
     tabs.push({ id: "gamemode", label: "Game Mode", icon: "joystick" });

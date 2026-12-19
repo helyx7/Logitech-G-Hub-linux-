@@ -132,7 +132,7 @@
     flex-direction: column;
     height: 395px;
     padding: 22px 22px 18px;
-    border: 1px solid transparent;
+    border: 1px solid var(--line);
     border-radius: var(--radius-lg);
     background: var(--surface);
     cursor: pointer;

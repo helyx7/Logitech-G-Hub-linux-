@@ -53,6 +53,7 @@
     gap: 18px;
     padding: 22px 16px 24px;
     background: var(--surface);
+    border: 1px solid var(--line);
     border-radius: var(--radius-lg);
     overflow-y: auto;
   }
@@ -81,14 +82,14 @@
     overflow: hidden;
   }
 
-  /* G HUB keeps the render to roughly two thirds of the stage height. */
+  /* Use the full stage height so mouse callouts and keycap stages breathe. */
   .render {
-    flex: 0 1 64%;
+    flex: 1 1 auto;
     display: grid;
     place-items: center;
     width: 100%;
     min-height: 0;
-    margin-top: 24px;
+    margin-top: 8px;
     overflow: hidden;
   }
 

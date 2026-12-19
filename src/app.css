@@ -59,7 +59,7 @@
   --font-ui: var(--font);
 
   --ease: cubic-bezier(0.22, 0.61, 0.36, 1);
-  --spotlight: radial-gradient(ellipse 60% 55% at 50% 45%, rgba(120, 150, 190, 0.14), transparent 70%);
+  --spotlight: radial-gradient(ellipse 68% 60% at 50% 42%, rgba(95, 145, 210, 0.16), rgba(30, 42, 60, 0.08) 48%, transparent 74%);
   --elevation: 0 18px 40px rgba(0, 0, 0, 0.6);
 }
 
@@ -154,7 +154,38 @@ a {
 
 .card {
   background: var(--surface);
+  border: 1px solid var(--line);
   border-radius: var(--radius);
+}
+
+.select {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.select select {
+  appearance: none;
+  padding: 7px 32px 7px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: border-color 120ms var(--ease), background 120ms var(--ease);
+}
+
+.select select:hover {
+  border-color: var(--line-strong);
+  background: var(--surface-3);
+}
+
+.select svg {
+  position: absolute;
+  right: 10px;
+  pointer-events: none;
+  color: var(--text-dim);
 }
 
 @media (prefers-reduced-motion: reduce) {

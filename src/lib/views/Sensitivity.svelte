@@ -6,11 +6,14 @@
   import DeviceWorkspace from "$lib/components/DeviceWorkspace.svelte";
   import DpiSlider from "$lib/components/DpiSlider.svelte";
   import Icon from "$lib/components/Icon.svelte";
+  import Segmented from "$lib/components/Segmented.svelte";
+  import Slider from "$lib/components/Slider.svelte";
+  import Toggle from "$lib/components/Toggle.svelte";
   import { artworkIds } from "$lib/device-ui";
   import { configStore } from "$lib/stores/config.svelte";
   import { deviceStore } from "$lib/stores/devices.svelte";
   import { ui } from "$lib/stores/ui.svelte";
-  import type { Device } from "$lib/types";
+  import type { Device, DeviceSettings } from "$lib/types";
 
   interface Props {
     device: Device;
@@ -143,6 +146,51 @@
 
   /** G HUB lists rates fastest first. */
   const rateOptions = $derived([...(device.reportRate?.availableHz ?? [])].sort((a, b) => b - a));
+
+  const hasScrollOrHaptics = $derived(
+    !!(
+      device.capabilities.smartShift ||
+      device.capabilities.hiresWheel ||
+      device.capabilities.thumbWheel ||
+      device.capabilities.haptic
+    ),
+  );
+  let ds = $state<DeviceSettings>({
+    autoSleepMin: 0,
+    inactivityLightingMin: 0,
+    lowBatteryMode: false,
+    lowBatteryThreshold: 15,
+    lowBatteryBrightness: 20,
+    leftHanded: false,
+    smartShiftActive: true,
+    smartShiftWheelMode: "ratchet",
+    smartShiftThreshold: 10,
+    hiresWheel: true,
+    invertScroll: false,
+    thumbWheelInvert: false,
+    hapticEnabled: true,
+    hapticLevel: 60,
+  });
+  let dsLoadedFor = $state<string | null>(null);
+  $effect(() => {
+    const id = device.id;
+    if (!hasScrollOrHaptics || dsLoadedFor === id) return;
+    dsLoadedFor = id;
+    untrack(() => {
+      api.getDeviceSettings(id).then((s) => (ds = { ...ds, ...s })).catch(() => {});
+    });
+  });
+
+  async function saveDs(patch: Partial<DeviceSettings>) {
+    const prev = ds;
+    ds = { ...ds, ...patch };
+    try {
+      ds = { ...ds, ...(await api.setDeviceSettings(device.id, ds)) };
+    } catch (e) {
+      ds = prev;
+      ui.toast(api.errorMessage(e), "error", 5000);
+    }
+  }
 </script>
 
 <DeviceWorkspace title="Sensitivity (DPI)" stageAlign="top">
@@ -247,6 +295,80 @@
             </button>
           </p>
         </div>
+
+        {#if hasScrollOrHaptics}
+          <section class="scroll-card">
+            <h3 class="section-title">Scroll &amp; Haptics</h3>
+            <div class="scroll-grid">
+              {#if device.capabilities.smartShift}
+                <div class="scroll-col">
+                  <span class="scroll-label">Wheel mode</span>
+                  <Segmented
+                    value={ds.smartShiftWheelMode ?? "ratchet"}
+                    options={[
+                      { value: "ratchet", label: "Ratchet" },
+                      { value: "freespin", label: "Free spin" },
+                    ]}
+                    onselect={(value) => saveDs({ smartShiftWheelMode: value as DeviceSettings["smartShiftWheelMode"] })}
+                  />
+                  <Toggle
+                    checked={ds.smartShiftActive ?? true}
+                    label="SmartShift auto free-spin"
+                    onchange={(checked) => saveDs({ smartShiftActive: checked })}
+                  />
+                  <Slider
+                    value={ds.smartShiftThreshold ?? 10}
+                    min={1}
+                    max={50}
+                    label="SmartShift threshold"
+                    disabled={!(ds.smartShiftActive ?? true)}
+                    oninput={(v) => (ds = { ...ds, smartShiftThreshold: v })}
+                    onchange={(v) => saveDs({ smartShiftThreshold: v })}
+                  />
+                </div>
+              {/if}
+
+              <div class="scroll-col">
+                {#if device.capabilities.hiresWheel}
+                  <Toggle
+                    checked={ds.hiresWheel ?? true}
+                    label="Hi-Res smooth scrolling"
+                    onchange={(checked) => saveDs({ hiresWheel: checked })}
+                  />
+                  <Toggle
+                    checked={ds.invertScroll ?? false}
+                    label="Invert vertical scrolling"
+                    onchange={(checked) => saveDs({ invertScroll: checked })}
+                  />
+                {/if}
+                {#if device.capabilities.thumbWheel}
+                  <Toggle
+                    checked={ds.thumbWheelInvert ?? false}
+                    label="Invert thumb wheel"
+                    onchange={(checked) => saveDs({ thumbWheelInvert: checked })}
+                  />
+                {/if}
+                {#if device.capabilities.haptic}
+                  <Toggle
+                    checked={ds.hapticEnabled ?? true}
+                    label="Haptic Sense feedback"
+                    onchange={(checked) => saveDs({ hapticEnabled: checked })}
+                  />
+                  <Slider
+                    value={ds.hapticLevel ?? 60}
+                    min={0}
+                    max={100}
+                    label="Haptic intensity"
+                    suffix="%"
+                    disabled={!(ds.hapticEnabled ?? true)}
+                    oninput={(v) => (ds = { ...ds, hapticLevel: v })}
+                    onchange={(v) => saveDs({ hapticLevel: v })}
+                  />
+                {/if}
+              </div>
+            </div>
+          </section>
+        {/if}
       </div>
     {/if}
   {/snippet}
@@ -452,5 +574,36 @@
 
   .diamond-btn:hover .diamond {
     transform: rotate(45deg) scale(1.2);
+  }
+
+  .scroll-card {
+    width: 100%;
+    margin-top: 38px;
+    padding: 20px 22px;
+    border-radius: var(--radius-lg);
+    background: var(--surface);
+    border: 1px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+
+  .scroll-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+    gap: 20px 26px;
+    align-items: start;
+  }
+
+  .scroll-col {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .scroll-label {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-dim);
   }
 </style>
