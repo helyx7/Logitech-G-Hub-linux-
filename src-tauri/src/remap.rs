@@ -44,6 +44,8 @@ pub enum Action {
     /// G HUB's other macro types, which only software can run.
     MacroRun(MacroPlay),
     LockScreen,
+    /// One notch per press (positive = up / right).
+    Scroll { vertical: i8, horizontal: i8 },
     /// G HUB's MR key: start, target and finish an on-the-fly recording.
     MacroRecord,
     Disabled,
@@ -90,7 +92,10 @@ impl Action {
                 Button::Macro { sector, offset }
             }
             Action::MacroRun(_) => return None,
-            Action::LockScreen | Action::MacroRecord => return None,
+            // The wheel tilts have a descriptor, a vertical notch does not.
+            Action::Scroll { horizontal: -1, .. } => Button::special(0x01),
+            Action::Scroll { horizontal: 1, .. } => Button::special(0x02),
+            Action::LockScreen | Action::MacroRecord | Action::Scroll { .. } => return None,
             Action::Disabled => Button::Disabled,
         })
     }
@@ -128,6 +133,14 @@ pub fn button_index(control: &str) -> Option<u8> {
     base.strip_prefix("button-").and_then(|n| n.parse::<u8>().ok()).and_then(|n| n.checked_sub(1))
 }
 
+/// The `0x1B04` control of an assignment's control id: `cid-00c3` → 0x00c3.
+/// `None` for anything else, G-Shift variants included: those controls have
+/// no second layer.
+pub fn control_cid(control: &str) -> Option<u16> {
+    let hex = control.strip_prefix("cid-")?;
+    (hex.len() == 4 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then(|| u16::from_str_radix(hex, 16).ok())?
+}
+
 /// Interprets one stored assignment.
 pub fn action_for(a: &Assignment, macros: &[MacroDef]) -> Option<Action> {
     let value = a.value.trim();
@@ -145,6 +158,10 @@ pub fn action_for(a: &Assignment, macros: &[MacroDef]) -> Option<Action> {
             "mouse-left" => Action::MouseButton(1),
             "mouse-right" => Action::MouseButton(2),
             "mouse-middle" => Action::MouseButton(3),
+            "mouse-scroll-up" => Action::Scroll { vertical: 1, horizontal: 0 },
+            "mouse-scroll-down" => Action::Scroll { vertical: -1, horizontal: 0 },
+            "mouse-scroll-left" => Action::Scroll { vertical: 0, horizontal: -1 },
+            "mouse-scroll-right" => Action::Scroll { vertical: 0, horizontal: 1 },
             "" | "unassign" | "disabled" => Action::Disabled,
             other => Action::Keys(keymap::parse_chord(other)?.codes),
         },
@@ -202,6 +219,10 @@ pub struct Plan {
     /// Which layer each pressed button was resolved in, so its release runs
     /// the same action even if the layer changed meanwhile.
     pub pressed_in_shift: u32,
+    /// Diverted `0x1B04` controls → action.
+    pub cid_actions: HashMap<u16, Action>,
+    /// The diverted controls held down, from the last event.
+    pub cid_pressed: Vec<u16>,
 }
 
 impl Plan {
@@ -213,6 +234,12 @@ impl Plan {
         }
         plan.shift_remapping = plan.remapping;
         for a in assignments {
+            if let Some(cid) = control_cid(&a.control) {
+                if let Some(action) = action_for(a, macros) {
+                    plan.cid_actions.insert(cid, action);
+                }
+                continue;
+            }
             let shifted = a.control.contains(":gshift");
             let Some(index) = button_index(&a.control) else { continue };
             let Some(action) = action_for(a, macros) else { continue };
@@ -266,6 +293,15 @@ impl Plan {
         let changed = self.pressed ^ mask;
         self.pressed = mask;
         (0..32u8).filter(|b| changed & (1 << b) != 0).map(|b| (b, mask & (1 << b) != 0)).collect()
+    }
+
+    /// The same for diverted controls: releases first, then presses.
+    pub fn cid_transitions(&mut self, held: &[u16]) -> Vec<(u16, bool)> {
+        let released = self.cid_pressed.iter().filter(|c| !held.contains(c)).map(|c| (*c, false));
+        let pressed = held.iter().filter(|c| !self.cid_pressed.contains(c)).map(|c| (*c, true));
+        let edges = released.chain(pressed).collect();
+        self.cid_pressed = held.to_vec();
+        edges
     }
 
     /// Resolves an edge to its action, honouring the layer it was pressed in.
@@ -402,6 +438,24 @@ impl Injector {
     /// Scroll wheel notches (positive = up) and horizontal scroll.
     pub fn scroll(&self, vertical: i32, horizontal: i32) -> std::io::Result<()> {
         self.with_device(|d| d.emit(&[(ui::EV_REL, ui::REL_WHEEL, vertical), (ui::EV_REL, ui::REL_HWHEEL, horizontal)]))
+    }
+
+    /// Runs the actions that only need this virtual keyboard. `key` names the
+    /// button, so a looping macro can be stopped. False when the action needs
+    /// the device or the profiles, which the caller has to do.
+    pub fn perform(self: &Arc<Self>, key: &str, action: &Action, pressed: bool) -> std::io::Result<bool> {
+        match action {
+            Action::Keys(codes) => self.chord(codes, pressed)?,
+            Action::MouseButton(n) => self.mouse_button(*n, pressed)?,
+            Action::Scroll { vertical, horizontal } if pressed => self.scroll(*vertical as i32, *horizontal as i32)?,
+            Action::Macro(steps) if pressed => self.play_macro(steps.clone()),
+            Action::MacroRun(play) => self.macro_edge(key, play, pressed),
+            Action::LockScreen if pressed => lock_screen(),
+            Action::Macro(_) | Action::LockScreen | Action::Scroll { .. } => {}
+            Action::GShift | Action::Disabled | Action::MacroRecord => {}
+            _ => return Ok(false),
+        }
+        Ok(true)
     }
 
     /// Plays macro steps on a separate thread so delays never block the pump.
@@ -667,6 +721,35 @@ mod tests {
         assert_eq!(plan.resolve(3, true), Some(Action::Keys(vec![keymap::KEY_LEFTCTRL, 46])));
         plan.shift_held = false;
         assert_eq!(plan.resolve(3, false), Some(Action::Keys(vec![keymap::KEY_LEFTCTRL, 46])), "release follows the press layer");
+    }
+
+    #[test]
+    fn scroll_actions_parse() {
+        for (value, vertical, horizontal) in [
+            ("mouse-scroll-up", 1, 0),
+            ("mouse-scroll-down", -1, 0),
+            ("mouse-scroll-left", 0, -1),
+            ("mouse-scroll-right", 0, 1),
+        ] {
+            assert_eq!(action_for(&a("button-4", "action", value), &[]), Some(Action::Scroll { vertical, horizontal }));
+        }
+        assert_eq!(Action::Scroll { vertical: 0, horizontal: -1 }.onboard_button(None), Some(Button::special(1)));
+        assert_eq!(Action::Scroll { vertical: 1, horizontal: 0 }.onboard_button(None), None);
+    }
+
+    #[test]
+    fn cid_controls_are_planned_apart_from_buttons() {
+        assert_eq!(control_cid("cid-00c3"), Some(0x00c3));
+        assert_eq!(control_cid("cid-01A0"), Some(0x01a0));
+        for bad in ["cid-c3", "cid-+0c3", "cid-00c3:gshift", "cid-zzzz", "button-4"] {
+            assert_eq!(control_cid(bad), None, "{bad}");
+        }
+        let mut plan = Plan::build(&[a("cid-00c3", "command", "ctrl+c"), a("cid-0053", "action", "mouse-middle")], &[], 0);
+        assert!(plan.actions.is_empty() && !plan.needs_spy());
+        assert_eq!(plan.cid_actions[&0x0053], Action::MouseButton(3));
+        assert_eq!(plan.cid_transitions(&[0xc3]), vec![(0xc3, true)]);
+        assert_eq!(plan.cid_transitions(&[0x53, 0xc4]), vec![(0xc3, false), (0x53, true), (0xc4, true)]);
+        assert_eq!(plan.cid_transitions(&[]), vec![(0x53, false), (0xc4, false)]);
     }
 
     #[test]

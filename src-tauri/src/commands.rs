@@ -57,6 +57,9 @@ impl DeviceListPayload {
 pub(crate) fn rescan_blocking(app: &AppHandle) -> DeviceListPayload {
     let manager = app.state::<DeviceManager>();
     let devices = manager.refresh();
+    if !manager.is_demo() {
+        crate::state::save_cached_snapshots(&devices);
+    }
     let payload = DeviceListPayload::build(&manager, devices);
     let _ = app.emit(EVENT_DEVICES, &payload);
     crate::refresh_tray_menu(app);
@@ -73,9 +76,62 @@ async fn rescan(app: &AppHandle) -> Result<DeviceListPayload> {
         .map_err(|e| Error::other(e.to_string()))
 }
 
+/// Runs blocking HID work off the async workers.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    tauri::async_runtime::spawn_blocking(f).await.map_err(|e| Error::other(e.to_string()))?
+}
+
 // ---------------------------------------------------------------------------
 // Devices
 // ---------------------------------------------------------------------------
+
+/// What the last scan found, from disk: something to show while the real scan
+/// runs.
+#[tauri::command]
+pub async fn get_cached_devices() -> Result<Vec<DeviceSnapshot>> {
+    blocking(|| Ok(crate::state::load_cached_snapshots())).await
+}
+
+/// The buttons and keys of a device that can be reassigned through `0x1B04`.
+#[tauri::command]
+pub async fn get_reprog_controls(app: AppHandle, device_id: String) -> Result<Vec<crate::hidpp::features::ReprogControl>> {
+    blocking(move || app.state::<DeviceManager>().reprog_controls(&device_id)).await
+}
+
+/// The Easy-Switch slots of a device.
+#[tauri::command]
+pub async fn get_device_hosts(app: AppHandle, device_id: String) -> Result<Vec<crate::hidpp::features::HostSlot>> {
+    blocking(move || app.state::<DeviceManager>().hosts(&device_id)).await
+}
+
+/// Sends a device to another of its hosts. It leaves this computer.
+#[tauri::command]
+pub async fn switch_device_host(app: AppHandle, device_id: String, host_index: u8) -> Result<()> {
+    blocking(move || app.state::<DeviceManager>().change_host(&device_id, host_index)).await
+}
+
+/// Writes the active profile into the device's onboard memory now.
+#[tauri::command]
+pub async fn sync_device_onboard(app: AppHandle, device_id: String) -> Result<()> {
+    blocking(move || {
+        let manager = app.state::<DeviceManager>();
+        crate::sync_onboard(&manager, &app.state::<Store>().get(), &device_id)?;
+        emit_device_update(&app, &manager, &device_id);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_daemon_status() -> Result<crate::daemon::DaemonStatus> {
+    blocking(|| Ok(crate::daemon::current_status())).await
+}
+
+/// Installs and starts the background service, or stops and removes it.
+#[tauri::command]
+pub async fn set_daemon_service(enabled: bool) -> Result<crate::daemon::DaemonStatus> {
+    blocking(move || crate::daemon::set_service(enabled)).await
+}
 
 // ---------------------------------------------------------------------------
 // Device permissions (udev rule)
@@ -228,23 +284,21 @@ pub async fn get_connected_devices(
 
 /// Full current state of one device: DPI and its steps, polling rate, battery.
 #[tauri::command]
-pub async fn get_device_state(
-    manager: State<'_, DeviceManager>,
-    device_id: String,
-) -> Result<DeviceSnapshot> {
-    manager.refresh_device(&device_id).or_else(|e| {
-        // A sleeping wireless device should still render its cached card.
-        manager.snapshot(&device_id).ok_or(e)
+pub async fn get_device_state(app: AppHandle, device_id: String) -> Result<DeviceSnapshot> {
+    blocking(move || {
+        let manager = app.state::<DeviceManager>();
+        manager.refresh_device(&device_id).or_else(|e| {
+            // A sleeping wireless device should still render its cached card.
+            manager.snapshot(&device_id).ok_or(e)
+        })
     })
+    .await
 }
 
 /// Lists the HID++ features a device exposes. Diagnostic aid for unknown hardware.
 #[tauri::command]
-pub async fn get_device_features(
-    manager: State<'_, DeviceManager>,
-    device_id: String,
-) -> Result<Vec<FeatureInfo>> {
-    let raw = manager.enumerate_features(&device_id)?;
+pub async fn get_device_features(app: AppHandle, device_id: String) -> Result<Vec<FeatureInfo>> {
+    let raw = blocking(move || app.state::<DeviceManager>().enumerate_features(&device_id)).await?;
     Ok(raw
         .into_iter()
         .map(|(id, index, kind)| FeatureInfo {
@@ -277,7 +331,16 @@ fn feature_name(id: u16) -> &'static str {
         0x1000 => "Battery Level Status",
         0x1001 => "Battery Voltage",
         0x1004 => "Unified Battery",
+        0x1814 => "Change Host",
+        0x1815 => "Hosts Info",
+        0x1982 => "Backlight",
+        0x19b0 => "Haptic Feedback",
         0x1b04 => "Reprogrammable Keys",
+        0x1d4b => "Wireless Device Status",
+        0x2111 => "SmartShift",
+        0x2121 => "High-Resolution Wheel",
+        0x2150 => "Thumb Wheel",
+        0x40a3 => "Fn Inversion",
         0x2201 => "Adjustable DPI",
         0x2205 => "Pointer Motion Scaling",
         0x8060 => "Adjustable Report Rate",
@@ -295,43 +358,46 @@ fn feature_name(id: u16) -> &'static str {
 #[tauri::command]
 pub async fn set_device_dpi(
     app: AppHandle,
-    manager: State<'_, DeviceManager>,
     device_id: String,
     dpi: u16,
-    store: State<'_, Store>,
 ) -> Result<DpiState> {
-    if manager.snapshot(&device_id).and_then(|s| s.onboard_mode) == Some(true) {
-        // Onboard mode: the ladder lives in the profile sector.
-        let cfg = store.get();
-        let dp = cfg
-            .profiles
-            .iter()
-            .find(|p| p.id == cfg.active_profile)
-            .and_then(|p| p.devices.get(&device_id))
-            .cloned()
-            .unwrap_or_default();
-        let mut stages = dp.dpi_stages.clone();
-        if stages.is_empty() {
-            stages = vec![dpi];
-        }
-        let active = match stages.iter().position(|s| *s == dpi) {
-            Some(i) => i,
-            None => {
-                let i = dp.active_stage.min(stages.len() - 1);
-                stages[i] = dpi;
-                i
+    blocking(move || {
+        let manager = app.state::<DeviceManager>();
+        let store = app.state::<Store>();
+        if manager.snapshot(&device_id).and_then(|s| s.onboard_mode) == Some(true) {
+            // Onboard mode: the ladder lives in the profile sector.
+            let cfg = store.get();
+            let dp = cfg
+                .profiles
+                .iter()
+                .find(|p| p.id == cfg.active_profile)
+                .and_then(|p| p.devices.get(&device_id))
+                .cloned()
+                .unwrap_or_default();
+            let mut stages = dp.dpi_stages.clone();
+            if stages.is_empty() {
+                stages = vec![dpi];
             }
-        };
-        manager.write_onboard_dpi(&device_id, &stages, active, dp.shift_stage, dp.report_rate_hz)?;
+            let active = match stages.iter().position(|s| *s == dpi) {
+                Some(i) => i,
+                None => {
+                    let i = dp.active_stage.min(stages.len() - 1);
+                    stages[i] = dpi;
+                    i
+                }
+            };
+            manager.write_onboard_dpi(&device_id, &stages, active, dp.shift_stage, dp.report_rate_hz)?;
+            emit_device_update(&app, &manager, &device_id);
+            return manager
+                .snapshot(&device_id)
+                .and_then(|s| s.dpi)
+                .ok_or_else(|| Error::other("no DPI state"));
+        }
+        let state = manager.set_dpi(&device_id, dpi)?;
         emit_device_update(&app, &manager, &device_id);
-        return manager
-            .snapshot(&device_id)
-            .and_then(|s| s.dpi)
-            .ok_or_else(|| Error::other("no DPI state"));
-    }
-    let state = manager.set_dpi(&device_id, dpi)?;
-    emit_device_update(&app, &manager, &device_id);
-    Ok(state)
+        Ok(state)
+    })
+    .await
 }
 
 /// Sets the USB polling rate in Hz (125 / 250 / 500 / 1000, plus 2–8 kHz on
@@ -339,32 +405,35 @@ pub async fn set_device_dpi(
 #[tauri::command]
 pub async fn set_polling_rate(
     app: AppHandle,
-    manager: State<'_, DeviceManager>,
     device_id: String,
     rate_hz: u32,
-    store: State<'_, Store>,
 ) -> Result<ReportRateState> {
-    if manager.snapshot(&device_id).and_then(|s| s.onboard_mode) == Some(true) {
-        let cfg = store.get();
-        let dp = cfg
-            .profiles
-            .iter()
-            .find(|p| p.id == cfg.active_profile)
-            .and_then(|p| p.devices.get(&device_id))
-            .cloned()
-            .unwrap_or_default();
-        let stages = if dp.dpi_stages.is_empty() { vec![800] } else { dp.dpi_stages.clone() };
-        manager.write_onboard_dpi(&device_id, &stages, dp.active_stage, dp.shift_stage, Some(rate_hz))?;
-        let _ = manager.refresh_device(&device_id);
+    blocking(move || {
+        let manager = app.state::<DeviceManager>();
+        let store = app.state::<Store>();
+        if manager.snapshot(&device_id).and_then(|s| s.onboard_mode) == Some(true) {
+            let cfg = store.get();
+            let dp = cfg
+                .profiles
+                .iter()
+                .find(|p| p.id == cfg.active_profile)
+                .and_then(|p| p.devices.get(&device_id))
+                .cloned()
+                .unwrap_or_default();
+            // Without stages of our own the device keeps its DPI ladder.
+            manager.write_onboard_dpi(&device_id, &dp.dpi_stages, dp.active_stage, dp.shift_stage, Some(rate_hz))?;
+            let _ = manager.refresh_device(&device_id);
+            emit_device_update(&app, &manager, &device_id);
+            return manager
+                .snapshot(&device_id)
+                .and_then(|s| s.report_rate)
+                .ok_or_else(|| Error::other("no report rate state"));
+        }
+        let state = manager.set_report_rate(&device_id, rate_hz)?;
         emit_device_update(&app, &manager, &device_id);
-        return manager
-            .snapshot(&device_id)
-            .and_then(|s| s.report_rate)
-            .ok_or_else(|| Error::other("no report rate state"));
-    }
-    let state = manager.set_report_rate(&device_id, rate_hz)?;
-    emit_device_update(&app, &manager, &device_id);
-    Ok(state)
+        Ok(state)
+    })
+    .await
 }
 
 #[derive(Debug, Deserialize)]
@@ -408,58 +477,63 @@ fn default_persist() -> bool {
 /// protocol error rather than silently doing nothing.
 #[tauri::command]
 pub async fn set_device_lighting(
-    manager: State<'_, DeviceManager>,
+    app: AppHandle,
     request: LightingRequest,
 ) -> Result<()> {
-    let rgb = parse_hex_color(&request.color)?;
-    let effect = match request.effect.as_str() {
-        "off" => LightEffect::Off,
-        "fixed" => LightEffect::Fixed,
-        "breathing" => LightEffect::Breathing {
-            rate_ms: request.rate_ms,
-            brightness: request.brightness,
-        },
-        "cycle" => LightEffect::Cycle {
-            rate_ms: request.rate_ms,
-            brightness: request.brightness,
-        },
-        "wave" => LightEffect::Wave {
-            rate_ms: request.rate_ms,
-            brightness: request.brightness,
-            direction: request.direction.unwrap_or(1),
-        },
-        "ripple" => LightEffect::Ripple { rate_ms: request.rate_ms },
-        other => return Err(Error::other(format!("unknown lighting effect '{other}'"))),
-    };
-    // 0x8071 devices take live RGB writes even in onboard mode, so they never
-    // need the onboard LED table — which is flash, rewritten on every colour
-    // picker drag.
-    let rgb_effects = manager
-        .with_handle(&request.device_id, |h| Ok(h.supports(crate::hidpp::features::lighting::ID_RGB_EFFECTS)))
-        .unwrap_or(false);
-    if !rgb_effects
-        && manager.snapshot(&request.device_id).and_then(|s| s.onboard_mode) == Some(true)
-        && request.persist
-    {
-        // Onboard mode: 0x8070 writes are ignored, the profile's LED table is
-        // what the device shows.
-        let zones: Vec<u8> = if request.zone == all_zones() {
-            (0..manager.snapshot(&request.device_id).map(|s| s.lighting_zones).unwrap_or(1).max(1)).collect()
-        } else {
-            vec![request.zone]
+    blocking(move || {
+        let manager = app.state::<DeviceManager>();
+        let rgb = parse_hex_color(&request.color)?;
+        let effect = match request.effect.as_str() {
+            "off" => LightEffect::Off,
+            "fixed" => LightEffect::Fixed,
+            "breathing" => LightEffect::Breathing {
+                rate_ms: request.rate_ms,
+                brightness: request.brightness,
+            },
+            "cycle" => LightEffect::Cycle {
+                rate_ms: request.rate_ms,
+                brightness: request.brightness,
+            },
+            "wave" => LightEffect::Wave {
+                rate_ms: request.rate_ms,
+                brightness: request.brightness,
+                direction: request.direction.unwrap_or(1),
+            },
+            "ripple" => LightEffect::Ripple { rate_ms: request.rate_ms },
+            other => return Err(Error::other(format!("unknown lighting effect '{other}'"))),
         };
-        let entries: Vec<(u8, [u8; 3], LightEffect)> = zones.into_iter().map(|z| (z, rgb, effect)).collect();
-        return manager.write_onboard_lighting(&request.device_id, &entries);
-    }
-    let mut result = manager.set_lighting(&request.device_id, request.zone, rgb, effect, request.persist);
-    // The failed call has already rescanned; a colour is safe to send twice.
-    if matches!(&result, Err(e) if crate::state::connection_lost(e)) {
-        result = manager.set_lighting(&request.device_id, request.zone, rgb, effect, request.persist);
-    }
-    if let Err(e) = &result {
-        log::warn!("{}: lighting zone {} not applied: {e}", request.device_id, request.zone);
-    }
-    result
+        // 0x8071 devices take live RGB writes even in onboard mode, so they never
+        // need the onboard LED table — which is flash, rewritten on every colour
+        // picker drag.
+        let rgb_effects = manager
+            .with_handle(&request.device_id, |h| Ok(h.supports(crate::hidpp::features::lighting::ID_RGB_EFFECTS)))
+            .unwrap_or(false);
+        if !rgb_effects
+            && manager.snapshot(&request.device_id).and_then(|s| s.onboard_mode) == Some(true)
+            && request.persist
+            && manager.onboard_leds_writable(&request.device_id)
+        {
+            // Onboard mode: 0x8070 writes are ignored, the profile's LED table is
+            // what the device shows.
+            let zones: Vec<u8> = if request.zone == all_zones() {
+                (0..manager.snapshot(&request.device_id).map(|s| s.lighting_zones).unwrap_or(1).max(1)).collect()
+            } else {
+                vec![request.zone]
+            };
+            let entries: Vec<(u8, [u8; 3], LightEffect)> = zones.into_iter().map(|z| (z, rgb, effect)).collect();
+            return manager.write_onboard_lighting(&request.device_id, &entries);
+        }
+        let mut result = manager.set_lighting(&request.device_id, request.zone, rgb, effect, request.persist);
+        // The failed call has already rescanned; a colour is safe to send twice.
+        if matches!(&result, Err(e) if crate::state::connection_lost(e)) {
+            result = manager.set_lighting(&request.device_id, request.zone, rgb, effect, request.persist);
+        }
+        if let Err(e) = &result {
+            log::warn!("{}: lighting zone {} not applied: {e}", request.device_id, request.zone);
+        }
+        result
+    })
+    .await
 }
 
 /// Switches a device in or out of on-board memory mode and remembers it.
@@ -468,27 +542,32 @@ pub async fn set_device_lighting(
 #[tauri::command]
 pub async fn set_onboard_mode(
     app: AppHandle,
-    manager: State<'_, DeviceManager>,
-    store: State<'_, Store>,
     device_id: String,
     on: bool,
 ) -> Result<DeviceSnapshot> {
-    manager.set_onboard_mode(&device_id, on)?;
-    let id = device_id.clone();
-    store.update(move |cfg| {
-        cfg.settings.onboard_mode_devices.retain(|d| *d != id);
+    blocking(move || {
+        let manager = app.state::<DeviceManager>();
+        let store = app.state::<Store>();
+        manager.set_onboard_mode(&device_id, on)?;
+        let id = device_id.clone();
+        store.update(move |cfg| {
+            cfg.settings.onboard_mode_devices.retain(|d| *d != id);
+            if on {
+                cfg.settings.onboard_mode_devices.push(id);
+            }
+        })?;
         if on {
-            cfg.settings.onboard_mode_devices.push(id);
+            if let Err(e) = crate::sync_onboard(&manager, &store.get(), &device_id) {
+                log::warn!("{device_id}: onboard memory not updated: {e}");
+            }
         }
-    })?;
-    if on {
-        crate::write_profile_to_device(&app, &device_id);
-    }
-    crate::apply_assignment_profiles(&app);
-    let _ = manager.refresh_device(&device_id);
-    emit_device_update(&app, &manager, &device_id);
-    let _ = app.emit(EVENT_CONFIG_CHANGED, store.get());
-    manager.snapshot(&device_id).ok_or(Error::NotConnected)
+        crate::apply_assignment_profiles(&app);
+        let _ = manager.refresh_device(&device_id);
+        emit_device_update(&app, &manager, &device_id);
+        let _ = app.emit(EVENT_CONFIG_CHANGED, store.get());
+        manager.snapshot(&device_id).ok_or(Error::NotConnected)
+    })
+    .await
 }
 
 /// One Freestyle key: the device's LED id and its colour.
@@ -503,13 +582,17 @@ pub struct PerKeyColour {
 /// and they are re-applied on start and profile switch).
 #[tauri::command]
 pub async fn set_per_key_lighting(
-    manager: State<'_, DeviceManager>,
+    app: AppHandle,
     device_id: String,
     keys: Vec<PerKeyColour>,
 ) -> Result<()> {
-    let leds: Vec<(u8, [u8; 3])> =
-        keys.iter().map(|k| Ok((k.led, parse_hex_color(&k.color)?))).collect::<Result<_>>()?;
-    manager.set_per_key(&device_id, &leds)
+    blocking(move || {
+        let manager = app.state::<DeviceManager>();
+        let leds: Vec<(u8, [u8; 3])> =
+            keys.iter().map(|k| Ok((k.led, parse_hex_color(&k.color)?))).collect::<Result<_>>()?;
+        manager.set_per_key(&device_id, &leds)
+    })
+    .await
 }
 
 /// Switches Game Mode on or off for a keyboard, with the active profile's
@@ -535,11 +618,8 @@ pub async fn set_game_mode(
 
 /// Every lighting zone: index, location name and the effects it accepts.
 #[tauri::command]
-pub async fn get_lighting_zones(
-    manager: State<'_, DeviceManager>,
-    device_id: String,
-) -> Result<Vec<crate::hidpp::features::ZoneInfo>> {
-    manager.lighting_zones(&device_id)
+pub async fn get_lighting_zones(app: AppHandle, device_id: String) -> Result<Vec<crate::hidpp::features::ZoneInfo>> {
+    blocking(move || app.state::<DeviceManager>().lighting_zones(&device_id)).await
 }
 
 fn parse_hex_color(s: &str) -> Result<[u8; 3]> {
@@ -559,17 +639,20 @@ fn parse_hex_color(s: &str) -> Result<[u8; 3]> {
 #[tauri::command]
 pub async fn read_batteries(
     app: AppHandle,
-    manager: State<'_, DeviceManager>,
 ) -> Result<Vec<BatteryEvent>> {
-    let events: Vec<BatteryEvent> = manager
-        .poll_batteries()
-        .into_iter()
-        .map(|(device_id, battery)| BatteryEvent { device_id, battery })
-        .collect();
-    for event in &events {
-        let _ = app.emit(EVENT_BATTERY, event);
-    }
-    Ok(events)
+    blocking(move || {
+        let manager = app.state::<DeviceManager>();
+        let events: Vec<BatteryEvent> = manager
+            .poll_batteries()
+            .into_iter()
+            .map(|(device_id, battery)| BatteryEvent { device_id, battery })
+            .collect();
+        for event in &events {
+            let _ = app.emit(EVENT_BATTERY, event);
+        }
+        Ok(events)
+    })
+    .await
 }
 
 /// Toggles the synthetic catalogue. Handy for UI work on a machine with no gear.
@@ -607,18 +690,22 @@ pub async fn save_config(store: State<'_, Store>, config: Config) -> Result<Conf
 }
 
 #[tauri::command]
-pub async fn set_active_profile(app: AppHandle, store: State<'_, Store>, profile_id: String) -> Result<Config> {
-    store.update(|cfg| {
-        if let Some(p) = cfg.profiles.iter().find(|p| p.id == profile_id) {
-            // Remember which of a game's profiles the user wants when it runs.
-            if let Some(app_id) = &p.application_id {
-                cfg.settings.active_profile_per_app.insert(app_id.clone(), p.id.clone());
+pub async fn set_active_profile(app: AppHandle, profile_id: String) -> Result<Config> {
+    blocking(move || {
+        let store = app.state::<Store>();
+        store.update(|cfg| {
+            if let Some(p) = cfg.profiles.iter().find(|p| p.id == profile_id) {
+                // Remember which of a game's profiles the user wants when it runs.
+                if let Some(app_id) = &p.application_id {
+                    cfg.settings.active_profile_per_app.insert(app_id.clone(), p.id.clone());
+                }
+                cfg.active_profile = profile_id;
             }
-            cfg.active_profile = profile_id;
-        }
-    })?;
-    crate::apply_all_profiles(&app);
-    Ok(store.get())
+        })?;
+        crate::apply_all_profiles(&app);
+        Ok(store.get())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -752,19 +839,23 @@ pub async fn save_device_profile(
 
 /// G HUB's ON-BOARD MEMORY SLOTS.
 #[tauri::command]
-pub async fn get_onboard_slots(manager: State<'_, DeviceManager>, device_id: String) -> Result<Vec<crate::state::OnboardSlot>> {
-    manager.onboard_slots(&device_id)
+pub async fn get_onboard_slots(app: AppHandle, device_id: String) -> Result<Vec<crate::state::OnboardSlot>> {
+    blocking(move || app.state::<DeviceManager>().onboard_slots(&device_id)).await
 }
 
 #[tauri::command]
 pub async fn set_onboard_slot_enabled(
-    manager: State<'_, DeviceManager>,
+    app: AppHandle,
     device_id: String,
     index: u8,
     enabled: bool,
 ) -> Result<Vec<crate::state::OnboardSlot>> {
-    manager.set_onboard_slot_enabled(&device_id, index, enabled)?;
-    manager.onboard_slots(&device_id)
+    blocking(move || {
+        let manager = app.state::<DeviceManager>();
+        manager.set_onboard_slot_enabled(&device_id, index, enabled)?;
+        manager.onboard_slots(&device_id)
+    })
+    .await
 }
 
 /// Writes one of OpenGHub's profiles into an on-board slot: its DPI, its
@@ -772,51 +863,55 @@ pub async fn set_onboard_slot_enabled(
 /// slot N takes the MN set of G-key bindings, since the keys pick slots.
 #[tauri::command]
 pub async fn write_profile_to_slot(
-    manager: State<'_, DeviceManager>,
-    store: State<'_, Store>,
+    app: AppHandle,
     device_id: String,
     index: u8,
     profile_id: String,
 ) -> Result<Vec<crate::state::OnboardSlot>> {
-    let cfg = store.get();
-    let dp = cfg
-        .profiles
-        .iter()
-        .find(|p| p.id == profile_id)
-        .and_then(|p| p.devices.get(&device_id))
-        .cloned()
-        .unwrap_or_default();
-    let dpi = (!dp.dpi_stages.is_empty()).then(|| {
-        let active = dp.active_stage.min(4) as u8;
-        (dp.dpi_stages.clone(), active, dp.shift_stage.map(|s| s.min(4) as u8).unwrap_or(active), dp.report_rate_hz)
-    });
-    let mut leds = Vec::new();
-    for (zone, l) in &dp.lighting_zones {
-        let Ok(z) = zone.parse::<u8>() else { continue };
-        let fx = match l.effect.as_str() {
-            "off" => LightEffect::Off,
-            "fixed" => LightEffect::Fixed,
-            "breathing" => LightEffect::Breathing { rate_ms: l.rate_ms, brightness: l.brightness },
-            "cycle" => LightEffect::Cycle { rate_ms: l.rate_ms, brightness: l.brightness },
-            _ => continue, // effects the slot's LED table cannot hold
-        };
-        let (id, union) = fx.encode(parse_hex_color(&l.color)?);
-        leds.push((z, id, union));
-    }
-    let keyboard = manager.snapshot(&device_id).map(|s| s.kind == crate::hidpp::registry::DeviceKind::Keyboard).unwrap_or(false);
-    let state = if keyboard && index < 3 { index + 1 } else { 1 };
-    let buttons: Vec<(u8, crate::hidpp::onboard::Button)> = dp
-        .assignments
-        .iter()
-        .filter(|a| crate::remap::m_state(&a.control) == state && !a.control.contains(":gshift"))
-        .filter_map(|a| {
-            let i = crate::remap::button_index(&a.control)?;
-            let b = crate::remap::action_for(a, &dp.macros)?.onboard_button(None)?;
-            Some((i, b))
-        })
-        .collect();
-    manager.write_onboard_slot(&device_id, index, dpi, &leds, &buttons)?;
-    manager.onboard_slots(&device_id)
+    blocking(move || {
+        let manager = app.state::<DeviceManager>();
+        let store = app.state::<Store>();
+        let cfg = store.get();
+        let dp = cfg
+            .profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .and_then(|p| p.devices.get(&device_id))
+            .cloned()
+            .unwrap_or_default();
+        let dpi = (!dp.dpi_stages.is_empty()).then(|| {
+            let active = dp.active_stage.min(4) as u8;
+            (dp.dpi_stages.clone(), active, dp.shift_stage.map(|s| s.min(4) as u8).unwrap_or(active), dp.report_rate_hz)
+        });
+        let mut leds = Vec::new();
+        for (zone, l) in &dp.lighting_zones {
+            let Ok(z) = zone.parse::<u8>() else { continue };
+            let fx = match l.effect.as_str() {
+                "off" => LightEffect::Off,
+                "fixed" => LightEffect::Fixed,
+                "breathing" => LightEffect::Breathing { rate_ms: l.rate_ms, brightness: l.brightness },
+                "cycle" => LightEffect::Cycle { rate_ms: l.rate_ms, brightness: l.brightness },
+                _ => continue, // effects the slot's LED table cannot hold
+            };
+            let (id, union) = fx.encode(parse_hex_color(&l.color)?);
+            leds.push((z, id, union));
+        }
+        let keyboard = manager.snapshot(&device_id).map(|s| s.kind == crate::hidpp::registry::DeviceKind::Keyboard).unwrap_or(false);
+        let state = if keyboard && index < 3 { index + 1 } else { 1 };
+        let buttons: Vec<(u8, crate::hidpp::onboard::Button)> = dp
+            .assignments
+            .iter()
+            .filter(|a| crate::remap::m_state(&a.control) == state && !a.control.contains(":gshift"))
+            .filter_map(|a| {
+                let i = crate::remap::button_index(&a.control)?;
+                let b = crate::remap::action_for(a, &dp.macros)?.onboard_button(None)?;
+                Some((i, b))
+            })
+            .collect();
+        manager.write_onboard_slot(&device_id, index, dpi, &leds, &buttons)?;
+        manager.onboard_slots(&device_id)
+    })
+    .await
 }
 
 /// Re-applies the active profile's lighting everywhere (after an animation or
@@ -997,8 +1092,16 @@ pub async fn bind_profile_application(
 use crate::profiles::DeviceSettings;
 
 #[tauri::command]
-pub async fn get_device_settings(store: State<'_, Store>, device_id: String) -> Result<DeviceSettings> {
-    Ok(store.get().settings.device_settings.get(&device_id).cloned().unwrap_or_default())
+pub async fn get_device_settings(
+    manager: State<'_, DeviceManager>,
+    store: State<'_, Store>,
+    device_id: String,
+) -> Result<DeviceSettings> {
+    let cfg = store.get();
+    Ok(match manager.snapshot(&device_id) {
+        Some(snap) => crate::device_settings(&cfg, &snap),
+        None => cfg.settings.device_settings.get(&device_id).cloned().unwrap_or_default(),
+    })
 }
 
 /// Stores the device settings and pushes them: timeouts into the onboard
@@ -1007,19 +1110,22 @@ pub async fn get_device_settings(store: State<'_, Store>, device_id: String) -> 
 #[tauri::command]
 pub async fn set_device_settings(
     app: AppHandle,
-    store: State<'_, Store>,
     device_id: String,
     settings: DeviceSettings,
 ) -> Result<DeviceSettings> {
-    let id = device_id.clone();
-    let s = settings.clone();
-    store.update(move |cfg| {
-        cfg.settings.device_settings.insert(id, s);
-    })?;
-    crate::apply_device_settings(&app, Some(&device_id));
-    crate::apply_assignment_profiles(&app);
-    let _ = app.emit(EVENT_CONFIG_CHANGED, store.get());
-    Ok(settings)
+    blocking(move || {
+        let store = app.state::<Store>();
+        let id = device_id.clone();
+        let s = settings.clone();
+        store.update(move |cfg| {
+            cfg.settings.device_settings.insert(id, s);
+        })?;
+        crate::apply_device_settings(&app, Some(&device_id));
+        crate::apply_assignment_profiles(&app);
+        let _ = app.emit(EVENT_CONFIG_CHANGED, store.get());
+        Ok(settings)
+    })
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -1208,28 +1314,31 @@ pub async fn get_lightsync_status(
 #[tauri::command]
 pub async fn apply_assignments(
     app: AppHandle,
-    manager: State<'_, DeviceManager>,
-    store: State<'_, Store>,
     device_id: String,
 ) -> Result<crate::state::AssignmentReport> {
-    let cfg = store.get();
-    let dp = cfg
-        .profiles
-        .iter()
-        .find(|p| p.id == cfg.active_profile)
-        .and_then(|p| p.devices.get(&device_id))
-        .cloned()
-        .unwrap_or_default();
-    let script_active = cfg
-        .profiles
-        .iter()
-        .find(|p| p.id == cfg.active_profile)
-        .and_then(|p| p.script.as_deref())
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false);
-    let report = manager.apply_assignments(&device_id, &dp.assignments, &dp.macros, script_active)?;
-    emit_device_update(&app, &manager, &device_id);
-    Ok(report)
+    blocking(move || {
+        let manager = app.state::<DeviceManager>();
+        let store = app.state::<Store>();
+        let cfg = store.get();
+        let dp = cfg
+            .profiles
+            .iter()
+            .find(|p| p.id == cfg.active_profile)
+            .and_then(|p| p.devices.get(&device_id))
+            .cloned()
+            .unwrap_or_default();
+        let script_active = cfg
+            .profiles
+            .iter()
+            .find(|p| p.id == cfg.active_profile)
+            .and_then(|p| p.script.as_deref())
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        let report = manager.apply_assignments(&device_id, &dp.assignments, &dp.macros, script_active)?;
+        emit_device_update(&app, &manager, &device_id);
+        Ok(report)
+    })
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -1636,10 +1745,14 @@ pub async fn read_text_file(path: String) -> Result<String> {
 /// Dumps all onboard memory to a file and returns its path.
 #[tauri::command]
 pub async fn backup_onboard_memory(
-    manager: State<'_, DeviceManager>,
+    app: AppHandle,
     device_id: String,
 ) -> Result<String> {
-    Ok(manager.backup_onboard(&device_id)?.display().to_string())
+    blocking(move || {
+        let manager = app.state::<DeviceManager>();
+        Ok(manager.backup_onboard(&device_id)?.display().to_string())
+    })
+    .await
 }
 
 #[derive(Debug, Serialize)]
@@ -1652,11 +1765,15 @@ pub struct OnboardProfiles {
 /// Reads and decodes the device's onboard profiles.
 #[tauri::command]
 pub async fn get_onboard_profiles(
-    manager: State<'_, DeviceManager>,
+    app: AppHandle,
     device_id: String,
 ) -> Result<OnboardProfiles> {
-    let (info, profiles) = manager.read_onboard_profiles(&device_id)?;
-    Ok(OnboardProfiles { info, profiles })
+    blocking(move || {
+        let manager = app.state::<DeviceManager>();
+        let (info, profiles) = manager.read_onboard_profiles(&device_id)?;
+        Ok(OnboardProfiles { info, profiles })
+    })
+    .await
 }
 
 /// Writes the profile's macro bindings into the device's onboard memory.
@@ -1665,23 +1782,31 @@ pub async fn get_onboard_profiles(
 /// otherwise be unrecoverable.
 #[tauri::command]
 pub async fn apply_onboard_macros(
-    manager: State<'_, DeviceManager>,
+    app: AppHandle,
     device_id: String,
     assignments: Vec<crate::hidpp::onboard::MacroAssignment>,
 ) -> Result<String> {
-    let backup = manager.backup_onboard(&device_id)?;
-    manager.apply_onboard_macros(&device_id, assignments)?;
-    Ok(backup.display().to_string())
+    blocking(move || {
+        let manager = app.state::<DeviceManager>();
+        let backup = manager.backup_onboard(&device_id)?;
+        manager.apply_onboard_macros(&device_id, assignments)?;
+        Ok(backup.display().to_string())
+    })
+    .await
 }
 
 /// Restores onboard memory from a backup file.
 #[tauri::command]
 pub async fn restore_onboard_memory(
-    manager: State<'_, DeviceManager>,
+    app: AppHandle,
     device_id: String,
     path: String,
 ) -> Result<usize> {
-    manager.restore_onboard(&device_id, std::path::Path::new(&path))
+    blocking(move || {
+        let manager = app.state::<DeviceManager>();
+        manager.restore_onboard(&device_id, std::path::Path::new(&path))
+    })
+    .await
 }
 
 // ---------------------------------------------------------------------------

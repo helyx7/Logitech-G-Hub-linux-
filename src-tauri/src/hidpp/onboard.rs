@@ -352,6 +352,11 @@ pub fn write_sector(h: &mut Handle, sector: u16, data: &[u8]) -> Result<()> {
     }
 
     h.call(idx, FN_MEMORY_WRITE_END, &[], ReportKind::Short)?;
+
+    // The device's own copy has to carry the checksum it was sent with.
+    if read_sector(h, sector, size, true)? != payload {
+        return Err(Error::other(format!("sector {sector} does not read back as written; restore the backup")));
+    }
     Ok(())
 }
 
@@ -592,10 +597,22 @@ pub const LEDS_OFFSET: usize = 208;
 pub const ALT_LEDS_OFFSET: usize = 230;
 pub const LED_SIZE: usize = 11;
 
+/// Whether the LED blocks are known to sit at [`LEDS_OFFSET`]. Verified for
+/// profile format 3 only; newer formats use other effect ids there.
+pub const fn leds_writable(info: &OnboardInfo) -> bool {
+    info.profile_format == 3
+}
+
 /// Writes lighting effects into the profile so the device shows them in
 /// onboard mode. `effects` are (zone, effect id, union) as `LightEffect::encode`
 /// produces; both LED copies get the same value.
 pub fn write_leds(h: &mut Handle, profile_sector: u16, effects: &[(u8, u8, [u8; 10])], info: &OnboardInfo) -> Result<()> {
+    if !leds_writable(info) {
+        return Err(Error::other(format!(
+            "onboard lighting is not supported for profile format {}; nothing was written",
+            info.profile_format
+        )));
+    }
     let size = info.sector_size as usize;
     let mut profile = read_sector(h, profile_sector, size, true)?;
     for (zone, id, union) in effects {
@@ -613,20 +630,24 @@ pub fn write_leds(h: &mut Handle, profile_sector: u16, effects: &[(u8, u8, [u8; 
 
 /// Power-management words in the profile header (libratbag's profile v3
 /// layout): seconds of inactivity before the lighting goes to sleep, and
-/// before the device powers off. `0xffff` = firmware default.
+/// before the device powers off. Little-endian, like the DPI table: a G502 X
+/// PLUS ships with `3c 00 2c 01`, 60 s and 300 s. `0xffff` = firmware default.
 pub const POWERSAVE_OFFSET: usize = 28;
 pub const POWEROFF_OFFSET: usize = 30;
 
-/// Writes the inactivity timeouts (seconds; `None` = leave as is).
-pub fn write_power(h: &mut Handle, profile_sector: u16, powersave_s: Option<u16>, poweroff_s: Option<u16>, info: &OnboardInfo) -> Result<()> {
-    let size = info.sector_size as usize;
-    let mut profile = read_sector(h, profile_sector, size, true)?;
+fn patch_power(profile: &mut [u8], powersave_s: Option<u16>, poweroff_s: Option<u16>) {
     if let Some(v) = powersave_s {
-        profile[POWERSAVE_OFFSET..POWERSAVE_OFFSET + 2].copy_from_slice(&v.to_be_bytes());
+        profile[POWERSAVE_OFFSET..POWERSAVE_OFFSET + 2].copy_from_slice(&v.to_le_bytes());
     }
     if let Some(v) = poweroff_s {
-        profile[POWEROFF_OFFSET..POWEROFF_OFFSET + 2].copy_from_slice(&v.to_be_bytes());
+        profile[POWEROFF_OFFSET..POWEROFF_OFFSET + 2].copy_from_slice(&v.to_le_bytes());
     }
+}
+
+/// Writes the inactivity timeouts (seconds; `None` = leave as is).
+pub fn write_power(h: &mut Handle, profile_sector: u16, powersave_s: Option<u16>, poweroff_s: Option<u16>, info: &OnboardInfo) -> Result<()> {
+    let mut profile = read_sector(h, profile_sector, info.sector_size as usize, true)?;
+    patch_power(&mut profile, powersave_s, poweroff_s);
     write_sector(h, profile_sector, &profile)
 }
 
@@ -647,12 +668,15 @@ pub fn write_dpi_table(
     if let Some(hz) = rate_hz {
         profile[0] = (1000 / hz.max(1)).clamp(1, 8) as u8;
     }
-    profile[1] = default_stage.min(4);
-    profile[2] = shift_stage.min(4);
-    for i in 0..5 {
-        // Unused slots repeat the last stage, as the factory table does.
-        let v = stages.get(i).or(stages.last()).copied().unwrap_or(800);
-        profile[3 + i * 2..5 + i * 2].copy_from_slice(&v.to_le_bytes());
+    // No stages: only the rate changes, the stored ladder stays.
+    if let Some(last) = stages.last() {
+        profile[1] = default_stage.min(4);
+        profile[2] = shift_stage.min(4);
+        for i in 0..5 {
+            // Unused slots repeat the last stage, as the factory table does.
+            let v = stages.get(i).unwrap_or(last);
+            profile[3 + i * 2..5 + i * 2].copy_from_slice(&v.to_le_bytes());
+        }
     }
     write_sector(h, profile_sector, &profile)
 }
@@ -809,6 +833,35 @@ mod tests {
             assert!(sector < info.sector_count as u16);
         }
         assert_eq!(macro_sector_for(&info, 0), 15);
+    }
+
+    #[test]
+    fn led_table_is_only_written_for_format_3() {
+        let mut info = OnboardInfo {
+            memory_model: 1,
+            profile_format: 5, // G502 X PLUS
+            macro_format: 1,
+            profile_count: 5,
+            profile_count_oob: 2,
+            button_count: 11,
+            sector_count: 16,
+            sector_size: 255,
+            mechanical_layout: 10,
+            various_info: 4,
+        };
+        assert!(!leds_writable(&info));
+        info.profile_format = 3;
+        assert!(leds_writable(&info));
+    }
+
+    #[test]
+    fn power_timeouts_are_little_endian() {
+        // Bytes 28..32 of a factory G502 X PLUS profile: 60 s and 300 s.
+        let mut profile = vec![0xffu8; 255];
+        patch_power(&mut profile, Some(60), Some(300));
+        assert_eq!(&profile[28..32], &[0x3c, 0x00, 0x2c, 0x01]);
+        patch_power(&mut profile, None, Some(600));
+        assert_eq!(&profile[28..32], &[0x3c, 0x00, 0x58, 0x02]);
     }
 
     #[test]

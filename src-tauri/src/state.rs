@@ -1,7 +1,8 @@
 //! Device manager: owns the HID handles, caches what we know about each device
 //! and keeps the frontend's view of the world in sync.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use hidapi::HidApi;
 use parking_lot::{Condvar, Mutex};
@@ -50,6 +51,30 @@ pub struct Capabilities {
     /// M1-M3 (0x8020): G-key bindings are kept per M-key.
     #[serde(default)]
     pub m_keys: bool,
+    /// Buttons and keys the host can take over (0x1B04).
+    #[serde(default)]
+    pub reprog_controls: bool,
+    /// White key backlight (0x1982).
+    #[serde(default)]
+    pub backlight: bool,
+    /// 0x40A3
+    #[serde(default)]
+    pub fn_inversion: bool,
+    /// 0x2111
+    #[serde(default)]
+    pub smart_shift: bool,
+    /// 0x2121
+    #[serde(default)]
+    pub hires_wheel: bool,
+    /// 0x2150
+    #[serde(default)]
+    pub thumb_wheel: bool,
+    /// 0x19B0
+    #[serde(default)]
+    pub haptic: bool,
+    /// Easy-Switch (0x1814 and 0x1815).
+    #[serde(default)]
+    pub multi_host: bool,
 }
 
 /// Static facts about a wheel, for the Steering Wheel page.
@@ -198,7 +223,12 @@ pub struct ButtonEvent {
     /// From a racing wheel (G HUB numbering) rather than a mouse; scripts
     /// only hear about mouse buttons.
     pub wheel: bool,
+    /// Set for a diverted `0x1B04` control; `button` is [`CID_BUTTON`] then.
+    pub cid: Option<u16>,
 }
+
+/// `ButtonEvent::button` of a control that only has a control id.
+pub const CID_BUTTON: u8 = 0xff;
 
 /// Why the device list came back empty. The dashboard renders a different
 /// message for each, because "no Logitech hardware" and "hardware is there but
@@ -255,6 +285,20 @@ struct Inner {
     /// Fingerprint of what was last written to each device's onboard button
     /// table, so profile switches and restarts do not rewrite flash needlessly.
     onboard_written: HashMap<String, u64>,
+    /// The profile and settings each device's flash was last synced with.
+    onboard_synced: HashMap<String, u64>,
+    /// Devices whose onboard memory has a backup, so writes do not dump it
+    /// again (256 packets) each time.
+    backed_up_devices: HashSet<String>,
+    /// Devices with diverted `0x1B04` controls: the feature index and the
+    /// controls diverted right now.
+    reprog: HashMap<String, (u8, Vec<u16>)>,
+    /// Devices that asked to be configured again since the last `poll_watch`.
+    reconfigure: HashSet<String>,
+    /// Per device: when it was first seen awake, and the last keep-alive.
+    keep_alive: HashMap<String, (Instant, Instant)>,
+    /// Never show the demo devices (the daemon).
+    headless: bool,
     snapshots: HashMap<String, DeviceSnapshot>,
     /// Address id (`046d:c547:1@3-6`) → the device's own id. A device keeps
     /// one id however it is connected, so its profile follows it from cable
@@ -290,6 +334,12 @@ impl DeviceManager {
                 plans: HashMap::new(),
                 spy_index: HashMap::new(),
                 onboard_written: HashMap::new(),
+                onboard_synced: HashMap::new(),
+                backed_up_devices: HashSet::new(),
+                reprog: HashMap::new(),
+                reconfigure: HashSet::new(),
+                keep_alive: HashMap::new(),
+                headless: false,
                 snapshots: HashMap::new(),
                 aliases: HashMap::new(),
                 gkey_index: HashMap::new(),
@@ -303,6 +353,13 @@ impl DeviceManager {
             }),
             plans_ready: Condvar::new(),
         }
+    }
+
+    /// A manager that reports an empty list instead of demo devices.
+    pub fn headless() -> Self {
+        let manager = Self::new();
+        manager.inner.lock().headless = true;
+        manager
     }
 
     /// Blocks while no device has a software-mode plan, so the button pump
@@ -430,7 +487,7 @@ impl DeviceManager {
         f: impl FnOnce(&mut Handle, u16, u16, &crate::hidpp::onboard::OnboardInfo) -> Result<T>,
     ) -> Result<T> {
         use crate::hidpp::onboard;
-        let product_id = inner.snapshots.get(id).map(|s| s.product_id).unwrap_or(0);
+        inner.ensure_backup(id)?;
         inner.with_handle(id, |h| {
             let info = onboard::read_info(h)?;
             let size = info.sector_size as usize;
@@ -441,8 +498,6 @@ impl DeviceManager {
                 .ok_or_else(|| Error::other("the device has no enabled onboard profile"))?;
             let sector = directory[profile].sector;
             let macro_sector = onboard::macro_sector_for(&info, profile);
-            let backup = onboard::backup(h, id, product_id)?;
-            write_backup(&backup)?;
             f(h, sector, macro_sector, &info)
         })
     }
@@ -572,6 +627,11 @@ impl DeviceManager {
             return Ok(report);
         }
 
+        if inner.reprog_wanted(id) {
+            inner.apply_reprog(id, assignments, macros)?;
+            report.software = inner.reprog.contains_key(id);
+        }
+
         if inner.wheels.contains_key(id) {
             let plan = Plan::build(assignments, macros, crate::wheel::GHUB_BUTTON_COUNT);
             report.software = !plan.actions.is_empty();
@@ -641,109 +701,18 @@ impl DeviceManager {
             inner.plans.insert(id.to_string(), plan);
         }
 
-        // Flash is written only when the table actually changed.
-        let fingerprint = {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            serde_json::to_string(assignments).unwrap_or_default().hash(&mut h);
-            serde_json::to_string(macros).unwrap_or_default().hash(&mut h);
-            h.finish()
-        };
-        // Every id the device goes by, for its factory table (see below).
-        let ids: Vec<u16> = inner
-            .snapshots
-            .get(id)
-            .map(|s| s.model_ids.iter().copied().chain([s.product_id]).collect())
-            .unwrap_or_default();
-        // With nothing assigned the table goes back to the factory one, so a
-        // binding removed in OpenGHub leaves the device too. Without a backup
-        // to take that table from, nothing is written. (Unchanged sectors are
-        // never rewritten, so this costs no flash.)
-        let no_factory = assignments.is_empty() && factory_buttons(&ids, 1).is_empty();
-        if onboard && (no_factory || inner.onboard_written.get(id) == Some(&fingerprint)) {
-            report.onboard = true;
-        } else if onboard {
-            use crate::hidpp::onboard;
-            let product_id = inner.snapshots.get(id).map(|s| s.product_id).unwrap_or(0);
-            let is_mouse = inner.snapshots.get(id).map(|s| s.kind == DeviceKind::Mouse).unwrap_or(false);
-            let result = inner.with_handle(id, |h| {
-                let info = onboard::read_info(h)?;
-                let size = info.sector_size as usize;
-                let directory = onboard::parse_directory(&onboard::read_sector(h, 0, size, true)?);
-                let profile = directory
-                    .iter()
-                    .position(|e| e.enabled)
-                    .ok_or_else(|| Error::other("the device has no enabled onboard profile"))?;
-                let sector = directory[profile].sector;
-                let macro_sector = onboard::macro_sector_for(&info, profile);
-
-                // Backup before touching flash, every time.
-                let backup = onboard::backup(h, id, product_id)?;
-                write_backup(&backup)?;
-
-                // The whole table is written every time: assigned buttons get
-                // their descriptor, every other button its factory default.
-                // Writing only the assigned ones let stale bindings pile up
-                // across profiles (a left click pointing at a dead macro).
-                let count = info.button_count as usize;
-                let factory = factory_buttons(&ids, count);
-                let mut buttons: Vec<(u8, bool, onboard::Button)> = Vec::new();
-                let mut macro_assignments: Vec<onboard::MacroAssignment> = Vec::new();
-                let mut covered = vec![false; count];
-                let mut covered_shift = vec![false; count];
-                for a in assignments {
-                    let shifted = a.control.contains(":gshift");
-                    let Some(index) = remap::button_index(&a.control) else { continue };
-                    let Some(action) = remap::action_for(a, macros) else { continue };
-                    if (index as usize) >= count {
-                        continue;
-                    }
-                    let done = if shifted { &mut covered_shift } else { &mut covered };
-                    match action {
-                        Action::Macro(steps) => {
-                            macro_assignments.push(onboard::MacroAssignment { button: index, steps, shifted });
-                            done[index as usize] = true;
-                        }
-                        other => {
-                            if let Some(b) = other.onboard_button(None) {
-                                buttons.push((index, shifted, b));
-                                done[index as usize] = true;
-                            }
-                        }
-                    }
-                }
-                for (i, done) in covered.iter().enumerate() {
-                    if !done {
-                        if let Some(b) = factory.get(i) {
-                            buttons.push((i as u8, false, *b));
-                        }
-                    }
-                }
-                // The G-Shift layer defaults to "unassigned", as the factory table has it.
-                for (i, done) in covered_shift.iter().enumerate() {
-                    if !done {
-                        buttons.push((i as u8, true, onboard::Button::Disabled));
-                    }
-                }
-                // Same guard as the software plan: something must be the left
-                // click. Mice only — on a keyboard button 0 is G1, not a click.
-                let has_primary = buttons.iter().any(|(_, sh, b)| !sh && matches!(b, onboard::Button::Mouse { mask: 1 }));
-                if is_mouse && !has_primary && count > 0 {
-                    buttons.retain(|(i, sh, _)| *sh || *i != 0);
-                    macro_assignments.retain(|m| m.shifted || m.button != 0);
-                    buttons.push((0, false, onboard::Button::Mouse { mask: 1 }));
-                }
-                onboard::apply_buttons(h, sector, macro_sector, &buttons, &macro_assignments, &info)
-            });
-            match result {
-                Ok(()) => {
-                    report.onboard = true;
-                    inner.onboard_written.insert(id.to_string(), fingerprint);
-                }
-                Err(e) => log::warn!("{id}: onboard button table not written: {e}"),
-            }
+        if onboard {
+            report.onboard = inner.write_onboard_buttons(id, assignments, macros);
         }
         Ok(report)
+    }
+
+    /// Writes the assignments into the onboard button table, for a device
+    /// that will run without OpenGHub. False when that did not work.
+    pub fn sync_onboard_buttons(&self, id: &str, assignments: &[Assignment], macros: &[MacroDef]) -> bool {
+        let m1: Vec<Assignment> = assignments.iter().filter(|a| remap::m_state(&a.control) == 1).cloned().collect();
+        let mut inner = self.inner.lock();
+        inner.demo || inner.write_onboard_buttons(id, &m1, macros)
     }
 
     /// Button edges since the last call, with the action each one maps to.
@@ -759,10 +728,7 @@ impl DeviceManager {
                 }
                 Some(crate::wheel::ghub_mask(&w.state.lock()))
             } else if let Some(gidx) = inner.gkey_index.get(&id).copied() {
-                let events = match inner.handles.get_mut(&id) {
-                    Some(h) => h.poll_events(),
-                    None => continue,
-                };
+                let Some(events) = inner.take_events(&id) else { continue };
                 // M1-M3 switch the G-key bindings, as in G HUB, and light
                 // their own LED.
                 let mut new_state = None;
@@ -775,6 +741,7 @@ impl DeviceManager {
                             pressed: ev.param(0) & 1 != 0,
                             action: Some(Action::MacroRecord),
                             wheel: false,
+                            cid: None,
                         });
                     }
                     for ev in &events {
@@ -806,15 +773,12 @@ impl DeviceManager {
                     let mask = u16::from_le_bytes([ev.param(0), ev.param(1)]) as u32;
                     for (button, pressed) in plan.transitions(mask) {
                         let action = plan.resolve(button, pressed);
-                        out.push(ButtonEvent { device_id: id.clone(), button, pressed, action, wheel: false });
+                        out.push(ButtonEvent { device_id: id.clone(), button, pressed, action, wheel: false, cid: None });
                     }
                 }
                 None
             } else if let Some(spy) = inner.spy_index.get(&id).copied() {
-                let events = match inner.handles.get_mut(&id) {
-                    Some(h) => h.poll_events(),
-                    None => continue,
-                };
+                let Some(events) = inner.take_events(&id) else { continue };
                 // Several reports may have queued; replay every edge in order.
                 let mut swap: Option<[u8; 16]> = None;
                 {
@@ -828,7 +792,7 @@ impl DeviceManager {
                                     swap = Some(if pressed { plan.shift_remapping } else { plan.remapping });
                                     continue;
                                 }
-                                out.push(ButtonEvent { device_id: id.clone(), button, pressed, action, wheel: false });
+                                out.push(ButtonEvent { device_id: id.clone(), button, pressed, action, wheel: false, cid: None });
                             }
                         }
                     }
@@ -838,6 +802,24 @@ impl DeviceManager {
                 if let Some(table) = swap {
                     if let Err(e) = inner.with_handle(&id, |h| features::write_remapping(h, &table)) {
                         log::debug!("gshift table swap failed: {e}");
+                    }
+                }
+                None
+            } else if let Some((index, _)) = inner.reprog.get(&id) {
+                let index = *index;
+                let Some(events) = inner.take_events(&id) else { continue };
+                let plan = inner.plans.get_mut(&id).expect("plan");
+                for held in events.iter().filter_map(|ev| features::diverted_controls(ev, index)) {
+                    for (cid, pressed) in plan.cid_transitions(&held) {
+                        let action = plan.cid_actions.get(&cid).cloned();
+                        out.push(ButtonEvent {
+                            device_id: id.clone(),
+                            button: CID_BUTTON,
+                            pressed,
+                            action,
+                            wheel: false,
+                            cid: Some(cid),
+                        });
                     }
                 }
                 None
@@ -852,7 +834,7 @@ impl DeviceManager {
                         plan.shift_held = pressed;
                         continue;
                     }
-                    out.push(ButtonEvent { device_id: id.clone(), button, pressed, action, wheel: true });
+                    out.push(ButtonEvent { device_id: id.clone(), button, pressed, action, wheel: true, cid: None });
                 }
             }
         }
@@ -865,7 +847,11 @@ impl DeviceManager {
         let mut inner = self.inner.lock();
         let ids: Vec<String> = inner.handles.keys().cloned().collect();
         for id in ids {
+            let diverted = inner.reprog.remove(&id).map(|(_, cids)| cids).unwrap_or_default();
             let _ = inner.with_handle(&id, |h| {
+                for cid in &diverted {
+                    let _ = features::set_control_reporting(h, *cid, Some(false), None, 0);
+                }
                 if h.supports(features::button_spy::ID) {
                     let mut table = [0u8; 16];
                     for (i, v) in table.iter_mut().enumerate() {
@@ -889,6 +875,175 @@ impl DeviceManager {
         }
         inner.plans.clear();
         inner.gkey_index.clear();
+    }
+
+    /// Lets go of every device without changing anything on it, so another
+    /// process can take over mid-use. The next `refresh` starts afresh.
+    pub fn close_handles(&self) {
+        let mut inner = self.inner.lock();
+        inner.handles.clear();
+        inner.wheels.clear();
+        inner.forget_missing(&[]);
+        inner.order.clear();
+    }
+
+    /// Reads what idle devices sent (the button pump reads the others) and
+    /// returns the ones that asked to be configured again.
+    pub fn poll_watch(&self) -> Vec<String> {
+        let mut inner = self.inner.lock();
+        let idle: Vec<String> = inner.handles.keys().filter(|id| !inner.plans.contains_key(*id)).cloned().collect();
+        for id in idle {
+            inner.take_events(&id);
+        }
+        inner.reconfigure.drain().collect()
+    }
+
+    /// Looks for devices that came or went since the last scan. Only slots
+    /// nothing is known about are pinged, so this never keeps a device awake.
+    /// The wait for replies happens without the device lock.
+    pub fn devices_changed(&self) -> bool {
+        let (known, automatic_demo) = {
+            let inner = self.inner.lock();
+            let known: Vec<(String, u8)> =
+                inner.handles.values().map(|h| (h.address.path.clone(), h.address.device_index)).collect();
+            (known, inner.demo && inner.empty_reason.is_some())
+        };
+        let api = {
+            let _turn = hidpp::HIDAPI_LOCK.lock();
+            HidApi::new()
+        };
+        let Ok(api) = api else { return false };
+        let endpoints = hidpp::enumerate(&api);
+        let gone = known.iter().any(|(path, _)| !endpoints.iter().any(|e| e.address.path == *path));
+        let came = || {
+            endpoints.iter().any(|e| {
+                if !e.is_receiver {
+                    return !known.iter().any(|(path, _)| *path == e.address.path)
+                        && Handle::open_for_discovery(&api, e.address.clone()).is_ok();
+                }
+                let slots: Vec<u8> = RECEIVER_CHILD_INDICES
+                    .into_iter()
+                    .filter(|i| !known.iter().any(|(path, index)| *path == e.address.path && index == i))
+                    .collect();
+                hidpp::ping_slots(&api, &e.address.path, &slots).is_ok_and(|alive| !alive.is_empty())
+            })
+        };
+        let changed = gone || came();
+        if changed && automatic_demo {
+            // The demo devices were only standing in for missing hardware.
+            let mut inner = self.inner.lock();
+            inner.demo = false;
+            inner.snapshots.clear();
+            inner.order.clear();
+        }
+        changed
+    }
+
+    /// Keeps devices awake for a while after their last use. `minutes` says
+    /// how long, 0 for not at all.
+    pub fn keep_alive_tick(&self, minutes: impl Fn(&DeviceSnapshot) -> u16) {
+        let now = Instant::now();
+        let mut inner = self.inner.lock();
+        let inner = &mut *inner;
+        for (id, handle) in inner.handles.iter_mut() {
+            let Some(snap) = inner.snapshots.get(id) else { continue };
+            let bluetooth_keyboard = snap.kind == DeviceKind::Keyboard && snap.connection == Connection::Bluetooth;
+            if !(snap.capabilities.backlight || bluetooth_keyboard) {
+                continue;
+            }
+            let (awake_since, last_sent) = inner.keep_alive.entry(id.clone()).or_insert((now, now));
+            // shortcut: behind a receiver only HID++ events count as use,
+            // plain typing goes to another node; read evdev when that matters.
+            let used = handle.last_input.map_or(*awake_since, |t| t.max(*awake_since));
+            if keep_alive_due(now - used, now - *last_sent, minutes(snap)) {
+                *last_sent = now;
+                // A version query changes nothing; the reply is not awaited.
+                if let Err(e) = handle.send(features::root::INDEX, features::root::FN_GET_PROTOCOL_VERSION, &[]) {
+                    log::debug!("{id}: keep-alive not sent: {e}");
+                }
+            }
+        }
+    }
+
+    // -- MX devices -----------------------------------------------------------
+
+    /// Writes the MX settings the user has chosen (`None` = leave alone). One
+    /// setting the device refuses does not stop the others.
+    pub fn apply_extended_settings(&self, id: &str, s: &crate::profiles::DeviceSettings) {
+        let mut inner = self.inner.lock();
+        let Some(caps) = inner.snapshots.get(id).map(|s| s.capabilities.clone()).filter(|_| !inner.demo) else { return };
+        let mut run = |what: &str, wanted: bool, f: &dyn Fn(&mut Handle) -> Result<()>| {
+            if wanted {
+                if let Err(e) = inner.with_handle(id, f) {
+                    log::warn!("{id}: {what} not applied: {e}");
+                }
+            }
+        };
+        let light = features::BacklightChange {
+            enabled: s.backlight_enabled,
+            mode: s.backlight_mode.as_deref(),
+            level: s.backlight_level,
+            timeout_min: s.backlight_timeout_min,
+        };
+        run("backlight", caps.backlight && light != Default::default(), &|h| features::write_backlight(h, &light));
+        if let Some(on) = s.fn_inversion {
+            run("Fn inversion", caps.fn_inversion, &|h| features::write_fn_inversion(h, on));
+        }
+        let (mode, active, threshold) = (s.smart_shift_wheel_mode.as_deref(), s.smart_shift_active, s.smart_shift_threshold);
+        run("SmartShift", caps.smart_shift && (mode.is_some() || active.is_some() || threshold.is_some()), &|h| {
+            features::write_smart_shift(h, mode, active, threshold)
+        });
+        run("wheel mode", caps.hires_wheel && (s.hires_wheel.is_some() || s.invert_scroll.is_some()), &|h| {
+            features::write_hires_wheel(h, s.hires_wheel, s.invert_scroll)
+        });
+        if let Some(on) = s.thumb_wheel_invert {
+            run("thumb wheel", caps.thumb_wheel, &|h| features::write_thumb_wheel_invert(h, on));
+        }
+        run("haptic feedback", caps.haptic && (s.haptic_enabled.is_some() || s.haptic_level.is_some()), &|h| {
+            features::write_haptic(h, s.haptic_enabled, s.haptic_level)
+        });
+    }
+
+    /// The controls `0x1B04` lets the host take over.
+    pub fn reprog_controls(&self, id: &str) -> Result<Vec<features::ReprogControl>> {
+        let mut inner = self.inner.lock();
+        if inner.demo {
+            return Ok(Vec::new());
+        }
+        inner.with_handle(id, features::read_reprog_controls)
+    }
+
+    pub fn hosts(&self, id: &str) -> Result<Vec<features::HostSlot>> {
+        let mut inner = self.inner.lock();
+        if inner.demo {
+            return Ok(Vec::new());
+        }
+        inner.with_handle(id, features::read_hosts)
+    }
+
+    pub fn change_host(&self, id: &str, host: u8) -> Result<()> {
+        let mut inner = self.inner.lock();
+        if inner.demo {
+            return Ok(());
+        }
+        inner.with_handle(id, |h| features::change_host(h, host))
+    }
+
+    // -- onboard sync bookkeeping ----------------------------------------------
+
+    /// Whether the device's flash still has to take `fingerprint`.
+    pub fn onboard_pending(&self, id: &str, fingerprint: u64) -> bool {
+        self.inner.lock().onboard_synced.get(id) != Some(&fingerprint)
+    }
+
+    pub fn mark_onboard_synced(&self, id: &str, fingerprint: u64) {
+        self.inner.lock().onboard_synced.insert(id.to_string(), fingerprint);
+    }
+
+    /// Whether the device's profile format has a lighting table we can write.
+    pub fn onboard_leds_writable(&self, id: &str) -> bool {
+        let mut inner = self.inner.lock();
+        inner.with_handle(id, crate::hidpp::onboard::read_info).is_ok_and(|i| crate::hidpp::onboard::leds_writable(&i))
     }
 
     // -- wheels ---------------------------------------------------------------
@@ -1271,7 +1426,7 @@ impl DeviceManager {
     pub fn set_onboard_slot_enabled(&self, id: &str, index: u8, enabled: bool) -> Result<()> {
         use crate::hidpp::onboard;
         let mut inner = self.inner.lock();
-        let product_id = inner.snapshots.get(id).map(|s| s.product_id).unwrap_or(0);
+        inner.ensure_backup(id)?;
         inner.with_handle(id, |h| {
             let info = onboard::read_info(h)?;
             let size = info.sector_size as usize;
@@ -1284,7 +1439,6 @@ impl DeviceManager {
             if !enabled && entries.iter().enumerate().all(|(i, e)| i == at || !e.enabled) {
                 return Err(Error::other("at least one on-board slot has to stay enabled"));
             }
-            write_backup(&onboard::backup(h, id, product_id)?)?;
             dir[at * 4 + 2] = enabled as u8;
             onboard::write_sector(h, 0, &dir)
         })
@@ -1305,7 +1459,7 @@ impl DeviceManager {
         if inner.demo {
             return Ok(());
         }
-        let product_id = inner.snapshots.get(id).map(|s| s.product_id).unwrap_or(0);
+        inner.ensure_backup(id)?;
         inner.with_handle(id, |h| {
             let info = onboard::read_info(h)?;
             let size = info.sector_size as usize;
@@ -1314,13 +1468,12 @@ impl DeviceManager {
                 .get(index as usize)
                 .map(|e| e.sector)
                 .ok_or_else(|| Error::other(format!("slot {} does not exist", index + 1)))?;
-            write_backup(&onboard::backup(h, id, product_id)?)?;
             if let Some((stages, default, shift, rate)) = &dpi {
                 if !stages.is_empty() {
                     onboard::write_dpi_table(h, sector, stages, *default, *shift, *rate, &info)?;
                 }
             }
-            if !leds.is_empty() {
+            if !leds.is_empty() && onboard::leds_writable(&info) {
                 onboard::write_leds(h, sector, leds, &info)?;
             }
             if !buttons.is_empty() {
@@ -1366,6 +1519,216 @@ impl DeviceManager {
 }
 
 impl Inner {
+    /// Makes sure a backup of the onboard memory exists before it is written:
+    /// one on disk, from any session, is enough.
+    fn ensure_backup(&mut self, id: &str) -> Result<()> {
+        if self.backed_up_devices.contains(id) {
+            return Ok(());
+        }
+        let product_id = self.snapshots.get(id).map(|s| s.product_id).unwrap_or(0);
+        if !has_backup(product_id) {
+            let backup = self.with_handle(id, |h| crate::hidpp::onboard::backup(h, id, product_id))?;
+            write_backup(&backup)?;
+        }
+        self.backed_up_devices.insert(id.to_string());
+        Ok(())
+    }
+
+    /// Writes the whole onboard button table, unless it already holds these
+    /// assignments. False when it could not be written.
+    fn write_onboard_buttons(&mut self, id: &str, assignments: &[Assignment], macros: &[MacroDef]) -> bool {
+        // Flash is written only when the table actually changed.
+        let fingerprint = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            serde_json::to_string(assignments).unwrap_or_default().hash(&mut h);
+            serde_json::to_string(macros).unwrap_or_default().hash(&mut h);
+            h.finish()
+        };
+        // Every id the device goes by, for its factory table (see below).
+        let ids: Vec<u16> = self
+            .snapshots
+            .get(id)
+            .map(|s| s.model_ids.iter().copied().chain([s.product_id]).collect())
+            .unwrap_or_default();
+        // With nothing assigned the table goes back to the factory one, so a
+        // binding removed in OpenGHub leaves the device too. Without a backup
+        // to take that table from, nothing is written. (Unchanged sectors are
+        // never rewritten, so this costs no flash.)
+        let no_factory = assignments.is_empty() && factory_buttons(&ids, 1).is_empty();
+        if no_factory || self.onboard_written.get(id) == Some(&fingerprint) {
+            return true;
+        }
+        {
+            use crate::hidpp::onboard;
+            if let Err(e) = self.ensure_backup(id) {
+                log::warn!("{id}: no backup, so the onboard button table was not written: {e}");
+                return false;
+            }
+            let is_mouse = self.snapshots.get(id).map(|s| s.kind == DeviceKind::Mouse).unwrap_or(false);
+            let result = self.with_handle(id, |h| {
+                let info = onboard::read_info(h)?;
+                let size = info.sector_size as usize;
+                let directory = onboard::parse_directory(&onboard::read_sector(h, 0, size, true)?);
+                let profile = directory
+                    .iter()
+                    .position(|e| e.enabled)
+                    .ok_or_else(|| Error::other("the device has no enabled onboard profile"))?;
+                let sector = directory[profile].sector;
+                let macro_sector = onboard::macro_sector_for(&info, profile);
+
+                // The whole table is written every time: assigned buttons get
+                // their descriptor, every other button its factory default.
+                // Writing only the assigned ones let stale bindings pile up
+                // across profiles (a left click pointing at a dead macro).
+                let count = info.button_count as usize;
+                let factory = factory_buttons(&ids, count);
+                let mut buttons: Vec<(u8, bool, onboard::Button)> = Vec::new();
+                let mut macro_assignments: Vec<onboard::MacroAssignment> = Vec::new();
+                let mut covered = vec![false; count];
+                let mut covered_shift = vec![false; count];
+                for a in assignments {
+                    let shifted = a.control.contains(":gshift");
+                    let Some(index) = remap::button_index(&a.control) else { continue };
+                    let Some(action) = remap::action_for(a, macros) else { continue };
+                    if (index as usize) >= count {
+                        continue;
+                    }
+                    let done = if shifted { &mut covered_shift } else { &mut covered };
+                    match action {
+                        Action::Macro(steps) => {
+                            macro_assignments.push(onboard::MacroAssignment { button: index, steps, shifted });
+                            done[index as usize] = true;
+                        }
+                        other => {
+                            if let Some(b) = other.onboard_button(None) {
+                                buttons.push((index, shifted, b));
+                                done[index as usize] = true;
+                            }
+                        }
+                    }
+                }
+                for (i, done) in covered.iter().enumerate() {
+                    if !done {
+                        if let Some(b) = factory.get(i) {
+                            buttons.push((i as u8, false, *b));
+                        }
+                    }
+                }
+                // The G-Shift layer defaults to "unassigned", as the factory table has it.
+                for (i, done) in covered_shift.iter().enumerate() {
+                    if !done {
+                        buttons.push((i as u8, true, onboard::Button::Disabled));
+                    }
+                }
+                // Same guard as the software plan: something must be the left
+                // click. Mice only — on a keyboard button 0 is G1, not a click.
+                let has_primary = buttons.iter().any(|(_, sh, b)| !sh && matches!(b, onboard::Button::Mouse { mask: 1 }));
+                if is_mouse && !has_primary && count > 0 {
+                    buttons.retain(|(i, sh, _)| *sh || *i != 0);
+                    macro_assignments.retain(|m| m.shifted || m.button != 0);
+                    buttons.push((0, false, onboard::Button::Mouse { mask: 1 }));
+                }
+                onboard::apply_buttons(h, sector, macro_sector, &buttons, &macro_assignments, &info)
+            });
+            match result {
+                Ok(()) => {
+                    self.onboard_written.insert(id.to_string(), fingerprint);
+                    true
+                }
+                Err(e) => {
+                    log::warn!("{id}: onboard button table not written: {e}");
+                    false
+                }
+            }
+        }
+    }
+
+    /// Whether assignments on this device go through `0x1B04`. Devices with a
+    /// button spy or G-keys report through those.
+    fn reprog_wanted(&self, id: &str) -> bool {
+        self.snapshots.get(id).is_some_and(|s| s.capabilities.reprog_controls)
+            && self.handles.get(id).is_some_and(|h| {
+                h.known_index(features::button_spy::ID).is_none() && h.known_index(features::gkeys::ID).is_none()
+            })
+    }
+
+    /// Diverts the assigned `0x1B04` controls and gives the others back.
+    fn apply_reprog(&mut self, id: &str, assignments: &[Assignment], macros: &[MacroDef]) -> Result<()> {
+        let mut plan = Plan::build(assignments, macros, 0);
+        let before = self.reprog.get(id).map(|(_, cids)| cids.clone()).unwrap_or_default();
+        if plan.cid_actions.is_empty() && before.is_empty() {
+            return Ok(());
+        }
+        let wanted: Vec<u16> = plan.cid_actions.keys().copied().collect();
+        let (index, diverted) = self.with_handle(id, |h| {
+            let index = h.feature_index(features::reprog::ID)?;
+            for cid in before.iter().filter(|c| !wanted.contains(c)) {
+                features::set_control_reporting(h, *cid, Some(false), None, 0)?;
+            }
+            let mut diverted = Vec::new();
+            for cid in wanted {
+                // Refused for controls that cannot be diverted, such as the
+                // left click; the rest still work. Sent even when already
+                // diverted: the device forgets it when it sleeps.
+                match features::set_control_reporting(h, cid, Some(true), None, 0) {
+                    Ok(()) => diverted.push(cid),
+                    Err(e @ Error::Protocol(_)) => {
+                        log::warn!("{id}: {} cannot be reassigned: {e}", features::cid_label(cid));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok((index, diverted))
+        })?;
+        if diverted.is_empty() {
+            self.reprog.remove(id);
+            self.plans.remove(id);
+            return Ok(());
+        }
+        // Keep what is held down, so its release is still seen as one.
+        if let Some(old) = self.plans.get(id) {
+            plan.cid_pressed = old.cid_pressed.clone();
+        }
+        self.plans.insert(id.to_string(), plan);
+        self.reprog.insert(id.to_string(), (index, diverted));
+        Ok(())
+    }
+
+    /// Everything a device sent on its own since the last call, after noting
+    /// whether it asked to be configured again. `None` without a handle.
+    fn take_events(&mut self, id: &str) -> Option<Vec<hidpp::Packet>> {
+        let handle = self.handles.get_mut(id)?;
+        let events = handle.poll_events();
+        // Heard from again after it was given up on: it slept, or was off.
+        if let Some(snap) = self.snapshots.get_mut(id).filter(|s| !s.online && !events.is_empty()) {
+            snap.online = true;
+            self.reconfigure.insert(id.to_string());
+        }
+        if let Some(status) = handle.known_index(features::WIRELESS_STATUS_ID) {
+            if events.iter().any(|ev| features::wants_reconfiguration(ev, status)) {
+                self.reconfigure.insert(id.to_string());
+            }
+        }
+        Some(events)
+    }
+
+    /// Drops everything kept about devices that are not in `present`.
+    fn forget_missing(&mut self, present: &[String]) {
+        self.handles.retain(|id, _| present.contains(id));
+        self.wheels.retain(|id, _| present.contains(id));
+        self.plans.retain(|id, _| present.contains(id));
+        self.spy_index.retain(|id, _| present.contains(id));
+        self.gkey_index.retain(|id, _| present.contains(id));
+        self.onboard_written.retain(|id, _| present.contains(id));
+        self.onboard_synced.retain(|id, _| present.contains(id));
+        self.reprog.retain(|id, _| present.contains(id));
+        self.reconfigure.retain(|id| present.contains(id));
+        self.keep_alive.retain(|id, _| present.contains(id));
+        self.snapshots.retain(|id, _| present.contains(id));
+        self.aliases.retain(|_, id| present.contains(id));
+    }
+
     fn ordered_snapshots(&self) -> Vec<DeviceSnapshot> {
         self.order.iter().filter_map(|id| self.snapshots.get(id).cloned()).collect()
     }
@@ -1378,8 +1741,11 @@ impl Inner {
         let Some(api) = self.api.as_mut() else {
             return;
         };
-        if let Err(e) = api.refresh_devices() {
-            log::warn!("hid refresh failed: {e}");
+        {
+            let _turn = hidpp::HIDAPI_LOCK.lock();
+            if let Err(e) = api.refresh_devices() {
+                log::warn!("hid refresh failed: {e}");
+            }
         }
 
         let endpoints = hidpp::enumerate(api);
@@ -1388,72 +1754,73 @@ impl Inner {
         let mut unopenable: Vec<String> = Vec::new();
         let mut seen: Vec<String> = Vec::new();
 
+        let mut jobs: Vec<ScanJob> = Vec::with_capacity(endpoints.len());
         for endpoint in &endpoints {
-            // A receiver is a bridge, not a device: probe its six child slots.
-            let indices: Vec<u8> = if endpoint.is_receiver {
-                RECEIVER_CHILD_INDICES.to_vec()
-            } else {
-                vec![hidpp::DEVICE_INDEX_WIRED]
-            };
-
             // Two receivers of one model: tell their children apart by port.
             let twin = endpoint.is_receiver
                 && endpoints.iter().filter(|e| e.is_receiver && e.address.product_id == endpoint.address.product_id).count() > 1;
             let port = if twin { hidpp::usb_port(&endpoint.address.path) } else { None };
-
+            let indices = if endpoint.is_receiver { &RECEIVER_CHILD_INDICES[..] } else { &[hidpp::DEVICE_INDEX_WIRED][..] };
+            let mut job = ScanJob { endpoint: endpoint.clone(), port, known: HashMap::new(), skip: Vec::new() };
             for index in indices {
-                let mut address = endpoint.address.clone();
-                address.device_index = index;
-                address.port = port.clone();
+                let address = DeviceAddress { device_index: *index, port: job.port.clone(), ..endpoint.address.clone() };
                 let address_id = address.id();
-
-                // Known connection: reuse its handle under the device's id.
-                if let Some(id) = self.aliases.get(&address_id).cloned().filter(|id| self.handles.contains_key(id)) {
-                    let handle = self.handles.get_mut(&id).expect("checked");
-                    if handle.address.id() != address_id || handle.ping().is_err() {
-                        if handle.address.id() == address_id {
-                            self.handles.remove(&id);
-                        }
+                let Some(id) = self.aliases.get(&address_id).cloned() else { continue };
+                // Known connection: its handle is reused under the device's id.
+                match self.handles.get(&id).map(|h| h.address == address) {
+                    Some(true) => {
+                        let handle = self.handles.remove(&id).expect("checked");
+                        let snapshot = self
+                            .snapshots
+                            .remove(&id)
+                            .unwrap_or_else(|| DeviceSnapshot::placeholder(&address, String::new(), DeviceKind::Other));
+                        job.known.insert(*index, (id, handle, snapshot));
+                    }
+                    Some(false) if self.handles[&id].address.id() != address_id => {
                         self.aliases.remove(&address_id);
-                        continue;
+                        job.skip.push(*index);
                     }
-                    let mut snapshot = self
-                        .snapshots
-                        .remove(&id)
-                        .unwrap_or_else(|| DeviceSnapshot::placeholder(&address, String::new(), DeviceKind::Other));
-                    probe(handle, &mut snapshot, endpoint);
-                    snapshot.id = id.clone();
-                    self.snapshots.insert(id.clone(), snapshot);
-                    seen.push(id);
+                    // Same address on another node (replugged), or no handle.
+                    _ => {
+                        self.handles.remove(&id);
+                        self.aliases.remove(&address_id);
+                    }
+                }
+            }
+            jobs.push(job);
+        }
+
+        // Endpoints are independent, so a slow one does not hold up the rest.
+        let shared: &HidApi = api;
+        let scans: Vec<Result<Vec<Found>>> = std::thread::scope(|scope| {
+            let threads: Vec<_> = jobs.into_iter().map(|job| scope.spawn(move || scan_endpoint(shared, job))).collect();
+            threads
+                .into_iter()
+                .map(|t| t.join().unwrap_or_else(|_| Err(Error::other("the device scan panicked"))))
+                .collect()
+        });
+
+        for (endpoint, scan) in endpoints.iter().zip(scans) {
+            let found = match scan {
+                Ok(found) => found,
+                Err(err) => {
+                    log::debug!("cannot open {}: {err}", endpoint.address.path);
+                    let label = endpoint
+                        .hid_product
+                        .clone()
+                        .or_else(|| registry::name_for(endpoint.address.product_id).map(str::to_owned))
+                        .unwrap_or_else(|| format!("{:04x}", endpoint.address.product_id));
+                    if !unopenable.contains(&label) {
+                        unopenable.push(label);
+                    }
                     continue;
                 }
-
-                let mut handle = match Handle::open(api, address.clone()) {
-                    Ok(h) => h,
-                    Err(err) => {
-                        log::debug!("cannot open {}: {err}", address.path);
-                        let label = endpoint
-                            .hid_product
-                            .clone()
-                            .or_else(|| registry::name_for(address.product_id).map(str::to_owned))
-                            .unwrap_or_else(|| format!("{:04x}", address.product_id));
-                        if !unopenable.contains(&label) {
-                            unopenable.push(label);
-                        }
-                        continue;
-                    }
-                };
-
-                // A receiver slot with nothing paired into it never answers.
-                if handle.ping().is_err() {
-                    continue;
-                }
-
-                let mut snapshot = DeviceSnapshot::placeholder(&address, String::new(), DeviceKind::Other);
-                probe(&mut handle, &mut snapshot, endpoint);
-                let id = device_identity(&snapshot)
-                    .filter(|id| !seen.contains(id))
-                    .unwrap_or_else(|| address_id.clone());
+            };
+            for Found { id, handle, mut snapshot } in found {
+                let address_id = handle.address.id();
+                let id = id.unwrap_or_else(|| {
+                    device_identity(&snapshot).filter(|id| !seen.contains(id)).unwrap_or_else(|| address_id.clone())
+                });
                 if let Some(old) = self.snapshots.remove(&id) {
                     // Same device, new connection: keep what is not re-read.
                     snapshot.onboard_mode = snapshot.onboard_mode.or(old.onboard_mode);
@@ -1499,14 +1866,7 @@ impl Inner {
         }
 
         // Drop anything that disappeared, preserving the order of what remains.
-        self.handles.retain(|id, _| seen.contains(id));
-        self.wheels.retain(|id, _| seen.contains(id));
-        self.plans.retain(|id, _| seen.contains(id));
-        self.spy_index.retain(|id, _| seen.contains(id));
-        self.gkey_index.retain(|id, _| seen.contains(id));
-        self.onboard_written.retain(|id, _| seen.contains(id));
-        self.snapshots.retain(|id, _| seen.contains(id));
-        self.aliases.retain(|_, id| seen.contains(id));
+        self.forget_missing(&seen);
         self.order = seen;
 
         if self.order.is_empty() {
@@ -1519,10 +1879,12 @@ impl Inner {
             } else {
                 EmptyReason::NoResponse
             };
-            log::info!("no HID++ devices available ({reason:?}) — falling back to demo devices");
-            self.empty_reason = Some(reason);
-            self.demo = true;
-            self.load_demo();
+            self.empty_reason = Some(reason.clone());
+            if !self.headless {
+                log::info!("no HID++ devices available ({reason:?}) — falling back to demo devices");
+                self.demo = true;
+                self.load_demo();
+            }
         } else {
             self.empty_reason = None;
         }
@@ -1552,6 +1914,10 @@ impl Inner {
             self.handles.remove(id);
             self.aliases.retain(|_, v| v != id);
             self.refresh();
+            if self.handles.contains_key(id) {
+                // A new connection starts without our settings.
+                self.reconfigure.insert(id.to_string());
+            }
             return result;
         }
         if let Err(Error::NotConnected) = result {
@@ -1680,6 +2046,20 @@ fn reload_onboard_profile(h: &mut Handle) -> Result<()> {
     Ok(())
 }
 
+/// Whether a readable backup of this product's memory is on disk.
+fn has_backup(product_id: u16) -> bool {
+    let prefix = format!("{product_id:04x}-");
+    let Some(dir) = crate::artwork::dir().parent().map(|d| d.join("backups")) else { return false };
+    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    entries.flatten().any(|e| {
+        e.file_name().to_str().is_some_and(|n| n.starts_with(&prefix))
+            && std::fs::read_to_string(e.path())
+                .ok()
+                .and_then(|t| serde_json::from_str::<crate::hidpp::onboard::MemoryBackup>(&t).ok())
+                .is_some_and(|b| b.sectors.len() == b.info.sector_count as usize)
+    })
+}
+
 /// Writes an onboard-memory backup to the data directory and returns its path.
 pub fn write_backup(backup: &crate::hidpp::onboard::MemoryBackup) -> Result<std::path::PathBuf> {
     let dir = crate::artwork::dir()
@@ -1764,7 +2144,108 @@ fn device_identity(snapshot: &DeviceSnapshot) -> Option<String> {
     snapshot.model_ids.iter().max().map(|pid| format!("046d:{pid:04x}:255"))
 }
 
+/// Whether a device idle for `idle` is due a keep-alive, `since_last` after
+/// the previous one. Stops for good once it was idle for `minutes`.
+fn keep_alive_due(idle: Duration, since_last: Duration, minutes: u16) -> bool {
+    const INTERVAL: Duration = Duration::from_secs(90);
+    idle < Duration::from_secs(minutes as u64 * 60) && since_last >= INTERVAL
+}
+
+/// Where the last scan is kept, so the window has devices to show at once.
+fn snapshot_cache_path() -> Option<std::path::PathBuf> {
+    directories::ProjectDirs::from("com", "openghub", "OpenGHub").map(|d| d.cache_dir().join("devices-cache.json"))
+}
+
+/// The devices of the last scan; empty when there is no usable cache.
+pub fn load_cached_snapshots() -> Vec<DeviceSnapshot> {
+    snapshot_cache_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_cached_snapshots(devices: &[DeviceSnapshot]) {
+    let Some(path) = snapshot_cache_path() else { return };
+    let real: Vec<&DeviceSnapshot> = devices.iter().filter(|d| !d.demo).collect();
+    let write = || -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_string(&real)?)?;
+        std::fs::rename(&tmp, &path)
+    };
+    if let Err(e) = write() {
+        log::debug!("device cache not written: {e}");
+    }
+}
+
+/// What one endpoint needs scanned, and what is already open on it.
+struct ScanJob {
+    endpoint: hidpp::Endpoint,
+    /// Set when two receivers of one model are attached.
+    port: Option<String>,
+    /// Device index → the device's id, open handle and last snapshot.
+    known: HashMap<u8, (String, Handle, DeviceSnapshot)>,
+    /// Slots whose device moved to another connection; left for the next scan.
+    skip: Vec<u8>,
+}
+
+/// A device that answered.
+struct Found {
+    /// The id it already had, when the connection was known.
+    id: Option<String>,
+    handle: Handle,
+    snapshot: DeviceSnapshot,
+}
+
+/// Scans one endpoint. Fails when the node cannot be opened.
+fn scan_endpoint(api: &HidApi, job: ScanJob) -> Result<Vec<Found>> {
+    let ScanJob { endpoint, port, mut known, skip } = job;
+    let address = |index: u8| DeviceAddress { device_index: index, port: port.clone(), ..endpoint.address.clone() };
+    let mut awake: Vec<(Option<(String, DeviceSnapshot)>, Handle)> = Vec::new();
+
+    if endpoint.is_receiver {
+        // A receiver is a bridge, not a device: ask its six child slots.
+        let slots: Vec<u8> = RECEIVER_CHILD_INDICES.into_iter().filter(|i| !skip.contains(i)).collect();
+        for (index, version) in hidpp::ping_slots(api, &endpoint.address.path, &slots)? {
+            match known.remove(&index) {
+                Some((id, handle, snapshot)) => awake.push((Some((id, snapshot)), handle)),
+                None => awake.push((None, Handle::open_known(api, address(index), version)?)),
+            }
+        }
+    } else if !skip.contains(&hidpp::DEVICE_INDEX_WIRED) {
+        match known.remove(&hidpp::DEVICE_INDEX_WIRED) {
+            Some((id, mut handle, snapshot)) => {
+                if handle.ping_fast().is_ok() {
+                    awake.push((Some((id, snapshot)), handle));
+                }
+            }
+            None => match Handle::open_for_discovery(api, address(hidpp::DEVICE_INDEX_WIRED)) {
+                Ok(handle) => awake.push((None, handle)),
+                Err(e @ Error::Hid(_)) => return Err(e),
+                Err(e) => log::debug!("{} does not answer: {e}", endpoint.address.path),
+            },
+        }
+    }
+
+    Ok(awake
+        .into_iter()
+        .map(|(previous, mut handle)| {
+            let (id, mut snapshot) = match previous {
+                Some((id, snapshot)) => (Some(id), snapshot),
+                None => (None, DeviceSnapshot::placeholder(&handle.address, String::new(), DeviceKind::Other)),
+            };
+            probe(&mut handle, &mut snapshot, &endpoint);
+            Found { id, handle, snapshot }
+        })
+        .collect())
+}
+
 fn probe(handle: &mut Handle, snapshot: &mut DeviceSnapshot, endpoint: &hidpp::Endpoint) {
+    if let Err(e) = handle.prefetch_features(features::SCANNED) {
+        log::debug!("features not looked up ahead: {e}");
+    }
     snapshot.model_ids = features::read_model_ids(handle).unwrap_or_default();
 
     // Through a receiver the address carries the dongle's product id, which
@@ -1837,7 +2318,17 @@ fn probe(handle: &mut Handle, snapshot: &mut DeviceSnapshot, endpoint: &hidpp::E
         wheel: false,
         g_keys: read_gkey_count(handle),
         m_keys: handle.supports(features::mkeys::ID),
+        reprog_controls: handle.supports(features::reprog::ID),
+        backlight: handle.supports(features::backlight::ID),
+        fn_inversion: handle.supports(features::fn_inversion::ID),
+        smart_shift: handle.supports(features::smart_shift::ID),
+        hires_wheel: handle.supports(features::hires_wheel::ID),
+        thumb_wheel: handle.supports(features::thumb_wheel::ID),
+        haptic: handle.supports(features::haptic::ID),
+        multi_host: handle.supports(features::hosts::ID_CHANGE) && handle.supports(features::hosts::ID_INFO),
     };
+    // Looked up once here, so `take_events` can recognise its notices.
+    handle.supports(features::WIRELESS_STATUS_ID);
 
     read_dynamic_state(handle, snapshot);
 }
@@ -1884,5 +2375,36 @@ fn read_dynamic_state(handle: &mut Handle, snapshot: &mut DeviceSnapshot) {
     }
     if snapshot.capabilities.lighting {
         snapshot.lighting_zones = features::lighting_zone_count(handle).unwrap_or(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keep_alive_runs_every_ninety_seconds_then_stops() {
+        let s = Duration::from_secs;
+        assert!(!keep_alive_due(s(10), s(89), 15));
+        assert!(keep_alive_due(s(100), s(90), 15));
+        assert!(keep_alive_due(s(899), s(90), 15));
+        assert!(!keep_alive_due(s(900), s(90), 15), "idle for 15 minutes: let it sleep");
+        assert!(!keep_alive_due(s(0), s(1000), 0), "0 switches it off");
+    }
+
+    #[test]
+    fn snapshots_survive_the_cache_format() {
+        let list = crate::demo::catalogue();
+        let back: Vec<DeviceSnapshot> = serde_json::from_str(&serde_json::to_string(&list).unwrap()).unwrap();
+        assert_eq!(back.len(), list.len());
+        assert_eq!(back[0].id, list[0].id);
+    }
+
+    #[test]
+    fn capabilities_use_the_contract_names() {
+        let json = serde_json::to_value(Capabilities::default()).unwrap();
+        for key in ["reprogControls", "backlight", "fnInversion", "smartShift", "hiresWheel", "thumbWheel", "haptic", "multiHost"] {
+            assert_eq!(json[key], false, "{key}");
+        }
     }
 }

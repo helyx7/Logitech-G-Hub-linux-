@@ -6,6 +6,7 @@ pub mod artwork;
 pub mod autostart;
 pub mod commands;
 pub mod community;
+pub mod daemon;
 pub mod demo;
 pub mod depot;
 pub mod firmware;
@@ -71,10 +72,42 @@ impl Drop for InitialScanDone {
     }
 }
 
+/// `openghub --daemon`: the device layer alone, until SIGTERM.
+pub fn run_daemon() {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    if let Err(e) = daemon::run() {
+        log::error!("{e}");
+        std::process::exit(1);
+    }
+}
+
+/// Stops everything that drives the devices and hands them over: to the
+/// daemon when one runs, otherwise back to their own onboard profile. Runs
+/// once, whichever of the tray, the event loop or a signal gets here first.
+fn shut_down(app: &tauri::AppHandle) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        app.state::<std::sync::Arc<scripting::Scripting>>().stop();
+        app.state::<std::sync::Arc<lightsync::LightSync>>().stop_all();
+        app.state::<gamemode::GameMode>().disable_all();
+        let manager = app.state::<DeviceManager>();
+        flush_onboard(&manager, &app.state::<Store>().get());
+        // The daemon waits for this process to end before it opens anything.
+        if daemon::request("RESUME") {
+            manager.close_handles();
+        } else {
+            manager.release_devices();
+        }
+        app.state::<std::sync::Arc<remap::Injector>>().release_all();
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     appimage_webkit_workarounds();
+    // Held until the process ends; keeps the daemon off the devices.
+    let _lock = daemon::lock_app();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -92,6 +125,11 @@ pub fn run() {
         .manage(std::sync::Arc::new(scripting::Scripting::new()))
         .setup(|app| {
             let handle = app.handle().clone();
+            let on_signal = handle.clone();
+            daemon::on_termination(move || {
+                shut_down(&on_signal);
+                on_signal.exit(0);
+            });
             app.manage(ScriptHost(spawn_script_host(handle.clone())));
 
             build_tray(app)?;
@@ -116,12 +154,14 @@ pub fn run() {
             tauri::async_runtime::spawn_blocking(move || {
                 // Opens the gate even if the scan panics, so the UI never hangs on it.
                 let done = InitialScanDone(handle.clone());
+                daemon::pause();
                 let payload = commands::rescan_blocking(&handle);
                 log::info!("found {} device(s) (demo: {})", payload.devices.len(), payload.demo);
                 spawn_artwork_fetch(handle.clone(), payload.devices);
                 drop(done);
                 lightsync::spawn(handle.clone());
                 spawn_button_pump(handle.clone());
+                spawn_device_watch(handle.clone());
                 spawn_wheel_telemetry(handle.clone());
                 spawn_battery_poller(handle.clone());
                 spawn_application_watcher(handle);
@@ -145,6 +185,13 @@ pub fn run() {
             commands::set_onboard_slot_enabled,
             commands::write_profile_to_slot,
             commands::get_connected_devices,
+            commands::get_cached_devices,
+            commands::get_reprog_controls,
+            commands::get_device_hosts,
+            commands::switch_device_host,
+            commands::sync_device_onboard,
+            commands::get_daemon_status,
+            commands::set_daemon_service,
             commands::get_udev_rule_status,
             commands::install_udev_rule,
             commands::get_autostart,
@@ -224,11 +271,7 @@ pub fn run() {
         .expect("error while building OpenGHub")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
-                app.state::<std::sync::Arc<scripting::Scripting>>().stop();
-                app.state::<std::sync::Arc<lightsync::LightSync>>().stop_all();
-                app.state::<gamemode::GameMode>().disable_all();
-                app.state::<DeviceManager>().release_devices();
-                app.state::<std::sync::Arc<remap::Injector>>().release_all();
+                shut_down(app);
             }
         });
 }
@@ -277,10 +320,7 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
             } else if id == "quit" {
                 // Give the devices back before going: identity remapping,
                 // spy off, onboard mode, released keys.
-                app.state::<std::sync::Arc<scripting::Scripting>>().stop();
-                app.state::<gamemode::GameMode>().disable_all();
-                app.state::<DeviceManager>().release_devices();
-                app.state::<std::sync::Arc<remap::Injector>>().release_all();
+                shut_down(app);
                 app.exit(0)
             }
         })
@@ -524,17 +564,43 @@ pub fn apply_wheel_profiles(app: &tauri::AppHandle) {
     }
 }
 
-/// Writes each device's power timeouts into its onboard profile. `only`
-/// limits it to one device.
+/// The settings of one device, with its model's defaults filled in.
+pub fn device_settings(cfg: &profiles::Config, snap: &state::DeviceSnapshot) -> profiles::DeviceSettings {
+    let ids: Vec<u16> = snap.model_ids.iter().copied().chain([snap.product_id]).collect();
+    cfg.settings.device_settings.get(&snap.id).cloned().unwrap_or_default().with_model_defaults(&ids)
+}
+
+/// The active profile's part for one device.
+fn active_device_profile<'a>(cfg: &'a profiles::Config, id: &str) -> Option<&'a profiles::DeviceProfile> {
+    cfg.profiles.iter().find(|p| p.id == cfg.active_profile)?.devices.get(id)
+}
+
+/// The connected devices a write should go to; `only` limits it to one.
+fn targets(manager: &DeviceManager, only: Option<&str>) -> Vec<state::DeviceSnapshot> {
+    let mut list = manager.snapshots();
+    list.retain(|s| !s.demo && s.online && only.map_or(true, |o| o == s.id));
+    list
+}
+
+/// Pushes the active profile to the hardware, apart from what needs the app:
+/// lighting, wheels, scripts and Game Mode. `only` limits it to one device.
+pub fn apply_hardware(manager: &DeviceManager, cfg: &profiles::Config, only: Option<&str>) {
+    write_onboard_modes(manager, cfg, only);
+    write_device_settings(manager, cfg, only);
+    write_sensitivity(manager, cfg, only);
+    write_assignments(manager, cfg, only);
+}
+
 pub fn apply_device_settings(app: &tauri::AppHandle, only: Option<&str>) {
-    let manager = app.state::<DeviceManager>();
-    let store = app.state::<Store>();
-    let cfg = store.get();
-    for snap in manager.snapshots() {
-        if snap.demo || !snap.online || !snap.capabilities.onboard_memory {
-            continue;
-        }
-        if only.is_some_and(|o| o != snap.id) {
+    write_device_settings(&app.state::<DeviceManager>(), &app.state::<Store>().get(), only);
+}
+
+/// Writes each device's own settings: the MX features, and the power timeouts
+/// into the onboard profile.
+fn write_device_settings(manager: &DeviceManager, cfg: &profiles::Config, only: Option<&str>) {
+    for snap in targets(manager, only) {
+        manager.apply_extended_settings(&snap.id, &device_settings(cfg, &snap));
+        if !snap.capabilities.onboard_memory {
             continue;
         }
         let Some(ds) = cfg.settings.device_settings.get(&snap.id) else { continue };
@@ -544,33 +610,63 @@ pub fn apply_device_settings(app: &tauri::AppHandle, only: Option<&str>) {
     }
 }
 
-/// Pushes the active profile's button assignments to every connected device.
-pub fn apply_assignment_profiles(app: &tauri::AppHandle) {
-    let manager = app.state::<DeviceManager>();
-    let store = app.state::<Store>();
-    let cfg = store.get();
-    let active = cfg.profiles.iter().find(|p| p.id == cfg.active_profile);
-    let script_active = active.and_then(|p| p.script.as_deref()).map(|s| !s.trim().is_empty()).unwrap_or(false);
-    for snap in manager.snapshots() {
-        if snap.demo || !snap.online {
+/// DPI and report rate of host-driven devices, which lose both when they
+/// power off. In onboard mode the profile in the device has them.
+fn write_sensitivity(manager: &DeviceManager, cfg: &profiles::Config, only: Option<&str>) {
+    for snap in targets(manager, only) {
+        if snap.onboard_mode == Some(true) {
             continue;
         }
-        let dp = active.and_then(|p| p.devices.get(&snap.id));
-        let mut assignments = dp.map(|d| d.assignments.clone()).unwrap_or_default();
-        // Left-handed layout: swap the two clicks unless the profile says otherwise.
-        if cfg.settings.device_settings.get(&snap.id).map(|d| d.left_handed).unwrap_or(false) {
-            for (control, value, label) in [("button-1", "mouse-right", "Secondary Click"), ("button-2", "mouse-left", "Primary Click")] {
-                if !assignments.iter().any(|a| a.control == control) {
-                    assignments.push(profiles::Assignment {
-                        control: control.into(),
-                        category: "action".into(),
-                        label: label.into(),
-                        value: value.into(),
-                    });
+        let Some(dp) = active_device_profile(cfg, &snap.id) else { continue };
+        let stage = dp.dpi_stages.get(dp.active_stage).or(dp.dpi_stages.last()).copied();
+        if let (Some(dpi), Some(now)) = (stage, &snap.dpi) {
+            if now.current != dpi {
+                if let Err(e) = manager.set_dpi(&snap.id, dpi) {
+                    log::warn!("{}: DPI not set: {e}", snap.name);
                 }
             }
         }
-        let macros = dp.map(|d| d.macros.clone()).unwrap_or_default();
+        if let (Some(hz), Some(now)) = (dp.report_rate_hz, &snap.report_rate) {
+            if now.current_hz != hz {
+                if let Err(e) = manager.set_report_rate(&snap.id, hz) {
+                    log::warn!("{}: report rate not set: {e}", snap.name);
+                }
+            }
+        }
+    }
+}
+
+/// Pushes the active profile's button assignments to every connected device.
+pub fn apply_assignment_profiles(app: &tauri::AppHandle) {
+    write_assignments(&app.state::<DeviceManager>(), &app.state::<Store>().get(), None);
+}
+
+/// A device's assignments and macros in the active profile, with the
+/// left-handed layout worked in.
+fn device_assignments(cfg: &profiles::Config, id: &str) -> (Vec<profiles::Assignment>, Vec<profiles::MacroDef>) {
+    let dp = active_device_profile(cfg, id);
+    let mut assignments = dp.map(|d| d.assignments.clone()).unwrap_or_default();
+    // Left-handed layout: swap the two clicks unless the profile says otherwise.
+    if cfg.settings.device_settings.get(id).map(|d| d.left_handed).unwrap_or(false) {
+        for (control, value, label) in [("button-1", "mouse-right", "Secondary Click"), ("button-2", "mouse-left", "Primary Click")] {
+            if !assignments.iter().any(|a| a.control == control) {
+                assignments.push(profiles::Assignment {
+                    control: control.into(),
+                    category: "action".into(),
+                    label: label.into(),
+                    value: value.into(),
+                });
+            }
+        }
+    }
+    (assignments, dp.map(|d| d.macros.clone()).unwrap_or_default())
+}
+
+fn write_assignments(manager: &DeviceManager, cfg: &profiles::Config, only: Option<&str>) {
+    let script = cfg.profiles.iter().find(|p| p.id == cfg.active_profile).and_then(|p| p.script.as_deref());
+    let script_active = script.is_some_and(|s| !s.trim().is_empty());
+    for snap in targets(manager, only) {
+        let (assignments, macros) = device_assignments(cfg, &snap.id);
         match manager.apply_assignments(&snap.id, &assignments, &macros, script_active) {
             Ok(r) if r.software || r.onboard => log::info!(
                 "{}: {} assignment(s) applied (software: {}, onboard: {})",
@@ -603,10 +699,10 @@ fn spawn_button_pump(app: tauri::AppHandle) {
                 let scripting = app.state::<std::sync::Arc<scripting::Scripting>>();
                 for ev in events {
                     // MR recording takes the MR key and the G-key it targets.
-                    if record_edge(&app, &ev) {
+                    if ev.cid.is_none() && record_edge(&app, &ev) {
                         continue;
                     }
-                    if !ev.wheel {
+                    if !ev.wheel && ev.cid.is_none() {
                         scripting.mouse_button(ev.button, ev.pressed);
                     }
                     if ev.action.is_some() {
@@ -701,58 +797,91 @@ fn bind_recording(app: &tauri::AppHandle, device: &str, button: u8, steps: Vec<h
     let _ = app.emit(commands::EVENT_CONFIG_CHANGED, store.get());
 }
 
+/// Watches for devices that arrive, leave, or wake up with their settings
+/// gone, and keeps the ones that want it awake.
+fn spawn_device_watch(app: tauri::AppHandle) {
+    std::thread::Builder::new()
+        .name("device-watch".into())
+        .spawn(move || {
+            let (mut nodes, mut last_look) = (daemon::hidraw_nodes(), std::time::Instant::now());
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                let tick = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let manager = app.state::<DeviceManager>();
+                    let now = daemon::hidraw_nodes();
+                    if nodes != now || last_look.elapsed() >= daemon::ARRIVAL_INTERVAL {
+                        nodes = now;
+                        last_look = std::time::Instant::now();
+                        if manager.devices_changed() {
+                            commands::rescan_blocking(&app);
+                        }
+                    }
+                    for id in manager.poll_watch() {
+                        log::info!("{id}: back, applying its settings");
+                        let _ = manager.refresh_device(&id);
+                        let cfg = app.state::<Store>().get();
+                        apply_hardware(&manager, &cfg, Some(&id));
+                        write_profile_lighting(&app, &id, None);
+                        if let Some(snap) = manager.snapshot(&id) {
+                            let _ = app.emit(commands::EVENT_DEVICE_UPDATED, snap);
+                        }
+                    }
+                    let cfg = app.state::<Store>().get();
+                    manager.keep_alive_tick(|snap| device_settings(&cfg, snap).keep_alive_min.unwrap_or(0));
+                }));
+                if tick.is_err() {
+                    log::error!("device watch tick panicked; continuing");
+                }
+            }
+        })
+        .expect("device watch thread");
+}
+
+/// Names the button behind an event, so a looping macro can be stopped by it.
+pub fn macro_key(ev: &state::ButtonEvent) -> String {
+    match ev.cid {
+        Some(cid) => format!("{}:{}", ev.device_id, hidpp::features::cid_control_id(cid)),
+        None => format!("{}:{}", ev.device_id, ev.button),
+    }
+}
+
 /// Runs one assignment edge. Keys are held for as long as the button is.
 fn perform(app: &tauri::AppHandle, ev: state::ButtonEvent) {
-    use remap::Action;
-    let injector = app.state::<std::sync::Arc<remap::Injector>>().inner().clone();
     let Some(action) = ev.action.as_ref() else { return };
-    let result: std::io::Result<()> = match action {
-        Action::Keys(codes) => injector.chord(codes, ev.pressed),
-        Action::MouseButton(n) => injector.mouse_button(*n, ev.pressed),
-        Action::Macro(steps) => {
-            if ev.pressed {
-                injector.play_macro(steps.clone());
-            }
-            Ok(())
-        }
-        Action::MacroRun(play) => {
-            injector.macro_edge(&format!("{}:{}", ev.device_id, ev.button), play, ev.pressed);
-            Ok(())
-        }
-        Action::LockScreen => {
-            if ev.pressed {
-                remap::lock_screen();
-            }
-            Ok(())
-        }
-        Action::DpiUp | Action::DpiDown | Action::DpiCycle | Action::DpiDefault | Action::DpiShift => {
-            dpi_action(app, &ev.device_id, action, ev.pressed);
-            Ok(())
-        }
-        Action::ProfileNext => {
+    let injector = app.state::<std::sync::Arc<remap::Injector>>().inner().clone();
+    match injector.perform(&macro_key(&ev), action, ev.pressed) {
+        Ok(true) => {}
+        Ok(false) if matches!(action, remap::Action::ProfileNext) => {
             if ev.pressed {
                 next_profile(app);
             }
-            Ok(())
         }
-        Action::GShift | Action::Disabled | Action::MacroRecord => Ok(()),
-    };
-    if let Err(e) = result {
-        log::warn!("assignment on {} button {} failed: {e}", ev.device_id, ev.button + 1);
+        Ok(false) => dpi_action(app, &ev.device_id, action, ev.pressed),
+        Err(e) => log::warn!("assignment on {} failed: {e}", macro_key(&ev)),
+    }
+}
+
+fn dpi_action(app: &tauri::AppHandle, device_id: &str, action: &remap::Action, pressed: bool) {
+    let store = app.state::<Store>();
+    let manager = app.state::<DeviceManager>();
+    if change_dpi(&manager, &store, device_id, action, pressed) {
+        let _ = app.emit(commands::EVENT_CONFIG_CHANGED, store.get());
+    }
+    if let Some(snap) = manager.snapshot(device_id) {
+        let _ = app.emit(commands::EVENT_DEVICE_UPDATED, snap);
     }
 }
 
 /// DPI up / down / cycle / default / shift against the profile's stage list,
 /// written to the device and saved back so the Sensitivity page follows.
-fn dpi_action(app: &tauri::AppHandle, device_id: &str, action: &remap::Action, pressed: bool) {
+/// True when the saved stage changed.
+pub fn change_dpi(manager: &DeviceManager, store: &Store, device_id: &str, action: &remap::Action, pressed: bool) -> bool {
     use remap::Action;
-    let store = app.state::<Store>();
-    let manager = app.state::<DeviceManager>();
     let cfg = store.get();
-    let Some(profile) = cfg.profiles.iter().find(|p| p.id == cfg.active_profile) else { return };
+    let Some(profile) = cfg.profiles.iter().find(|p| p.id == cfg.active_profile) else { return false };
     let dp = profile.devices.get(device_id).cloned().unwrap_or_default();
     if dp.dpi_stages.is_empty() {
-        return;
+        return false;
     }
     let last = dp.dpi_stages.len() - 1;
     let current = dp.active_stage.min(last);
@@ -764,13 +893,10 @@ fn dpi_action(app: &tauri::AppHandle, device_id: &str, action: &remap::Action, p
         if let Err(e) = manager.set_dpi(device_id, target) {
             log::warn!("dpi shift failed: {e}");
         }
-        if let Some(snap) = manager.snapshot(device_id) {
-            let _ = app.emit(commands::EVENT_DEVICE_UPDATED, snap);
-        }
-        return;
+        return false;
     }
     if !pressed {
-        return;
+        return false;
     }
     let next = match action {
         Action::DpiUp => (current + 1).min(last),
@@ -783,54 +909,53 @@ fn dpi_action(app: &tauri::AppHandle, device_id: &str, action: &remap::Action, p
         _ => current,
     };
     if next == current && !matches!(action, Action::DpiDefault) {
-        return;
+        return false;
     }
-    match manager.set_dpi(device_id, dp.dpi_stages[next]) {
-        Ok(_) => {
-            let id = device_id.to_string();
-            let pid = profile.id.clone();
-            let _ = store.update(|c| {
-                if let Some(p) = c.profiles.iter_mut().find(|p| p.id == pid) {
-                    if let Some(d) = p.devices.get_mut(&id) {
-                        d.active_stage = next;
-                    }
-                }
-            });
-            let _ = app.emit(commands::EVENT_CONFIG_CHANGED, store.get());
-            if let Some(snap) = manager.snapshot(device_id) {
-                let _ = app.emit(commands::EVENT_DEVICE_UPDATED, snap);
-            }
+    if let Err(e) = manager.set_dpi(device_id, dp.dpi_stages[next]) {
+        log::warn!("dpi action failed: {e}");
+        return false;
+    }
+    let saved = store.update(|c| {
+        if let Some(d) = c.profiles.iter_mut().find(|p| p.id == profile.id).and_then(|p| p.devices.get_mut(device_id)) {
+            d.active_stage = next;
         }
-        Err(e) => log::warn!("dpi action failed: {e}"),
+    });
+    if let Err(e) = saved {
+        log::warn!("dpi stage not saved: {e}");
     }
+    true
 }
 
-/// Cycles to the next enabled profile, as G HUB's "profile cycle" does.
-fn next_profile(app: &tauri::AppHandle) {
-    let store = app.state::<Store>();
+/// Makes the next enabled profile the active one, as G HUB's "profile cycle"
+/// does. False when there is no other.
+pub fn select_next_profile(store: &Store) -> bool {
     let cfg = store.get();
     let enabled: Vec<&profiles::Profile> = cfg.profiles.iter().filter(|p| !p.disabled).collect();
     if enabled.len() < 2 {
-        return;
+        return false;
     }
     let pos = enabled.iter().position(|p| p.id == cfg.active_profile).unwrap_or(0);
     let next = enabled[(pos + 1) % enabled.len()].id.clone();
-    let _ = store.update(|c| c.active_profile = next);
-    let _ = app.emit(commands::EVENT_CONFIG_CHANGED, store.get());
-    apply_all_profiles(app);
+    if let Err(e) = store.update(|c| c.active_profile = next) {
+        log::warn!("active profile not saved: {e}");
+    }
+    true
+}
+
+fn next_profile(app: &tauri::AppHandle) {
+    let store = app.state::<Store>();
+    if select_next_profile(&store) {
+        let _ = app.emit(commands::EVENT_CONFIG_CHANGED, store.get());
+        apply_all_profiles(app);
+    }
 }
 
 /// Everything a profile switch or rescan has to push to the hardware.
 pub fn apply_all_profiles(app: &tauri::AppHandle) {
     apply_wheel_profiles(app);
-    apply_onboard_modes(app);
+    apply_hardware(&app.state::<DeviceManager>(), &app.state::<Store>().get(), None);
     apply_game_modes(app);
-    apply_device_settings(app, None);
-    apply_assignment_profiles(app);
     apply_lighting_profiles(app);
-    for id in app.state::<Store>().with(|c| c.settings.onboard_mode_devices.clone()) {
-        write_profile_to_device(app, &id);
-    }
     apply_profile_script(app);
 }
 
@@ -974,23 +1099,23 @@ fn script_set_dpi(app: &tauri::AppHandle, table: Option<Vec<u16>>, index: usize)
     }
 }
 
-/// Puts the devices the user chose into on-board memory mode after a rescan,
-/// and writes the active profile into them. Everything else stays host-driven.
-pub fn apply_onboard_modes(app: &tauri::AppHandle) {
-    let manager = app.state::<DeviceManager>();
-    let store = app.state::<Store>();
-    let chosen = store.get().settings.onboard_mode_devices;
-    for snap in manager.snapshots() {
-        if snap.demo || !snap.capabilities.onboard_memory {
+/// Puts the devices the user chose into on-board memory mode, with the active
+/// profile written into them. Everything else stays host-driven.
+fn write_onboard_modes(manager: &DeviceManager, cfg: &profiles::Config, only: Option<&str>) {
+    for snap in targets(manager, only) {
+        if !snap.capabilities.onboard_memory {
             continue;
         }
-        let want = chosen.contains(&snap.id);
-        if want && snap.onboard_mode != Some(true) {
-            match manager.set_onboard_mode(&snap.id, true) {
-                Ok(_) => write_profile_to_device(app, &snap.id),
-                Err(e) => log::warn!("{}: onboard mode not set: {e}", snap.name),
+        let want = cfg.settings.onboard_mode_devices.contains(&snap.id);
+        if want {
+            if snap.onboard_mode != Some(true) {
+                if let Err(e) = manager.set_onboard_mode(&snap.id, true) {
+                    log::warn!("{}: onboard mode not set: {e}", snap.name);
+                    continue;
+                }
             }
-        } else if !want && snap.onboard_mode == Some(true) {
+            sync_if_changed(manager, cfg, &snap);
+        } else if snap.onboard_mode == Some(true) {
             // Not chosen here (or chosen in G HUB on another OS): host mode
             // while we run, so assignments and scripts see the buttons. Quit
             // hands the device back to its onboard profile.
@@ -1001,19 +1126,49 @@ pub fn apply_onboard_modes(app: &tauri::AppHandle) {
     }
 }
 
-/// Writes the active profile's DPI ladder and lighting into a device's onboard
-/// profile — "effects on device". Assignments go through `apply_assignments`.
-pub fn write_profile_to_device(app: &tauri::AppHandle, device_id: &str) {
-    let manager = app.state::<DeviceManager>();
-    let store = app.state::<Store>();
-    let cfg = store.get();
-    let Some(dp) = cfg.profiles.iter().find(|p| p.id == cfg.active_profile).and_then(|p| p.devices.get(device_id)) else {
-        return;
-    };
-    if !dp.dpi_stages.is_empty() {
-        if let Err(e) = manager.write_onboard_dpi(device_id, &dp.dpi_stages, dp.active_stage, dp.shift_stage, dp.report_rate_hz) {
-            log::warn!("{device_id}: onboard DPI not written: {e}");
+/// Identifies what `sync_onboard` would write for a device.
+fn onboard_fingerprint(cfg: &profiles::Config, id: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    // Through `Value`, whose maps are sorted; a HashMap's order is not stable.
+    let wanted = (active_device_profile(cfg, id), cfg.settings.device_settings.get(id));
+    serde_json::to_value(wanted).map(|v| v.to_string()).unwrap_or_default().hash(&mut h);
+    h.finish()
+}
+
+fn sync_if_changed(manager: &DeviceManager, cfg: &profiles::Config, snap: &state::DeviceSnapshot) {
+    if manager.onboard_pending(&snap.id, onboard_fingerprint(cfg, &snap.id)) {
+        if let Err(e) = sync_onboard(manager, cfg, &snap.id) {
+            log::warn!("{}: onboard memory not updated: {e}", snap.name);
         }
+    }
+}
+
+/// Writes what is still missing into every device's onboard profile, so they
+/// behave the same once nothing drives them.
+pub fn flush_onboard(manager: &DeviceManager, cfg: &profiles::Config) {
+    for snap in targets(manager, None) {
+        if snap.capabilities.onboard_memory {
+            sync_if_changed(manager, cfg, &snap);
+        }
+    }
+}
+
+/// Writes the active profile into a device's onboard profile: DPI ladder,
+/// report rate, power timeouts, buttons, macros, and the lighting where its
+/// layout is known. Stops at the first failure, since a device that went to
+/// sleep would time out on every step.
+pub fn sync_onboard(manager: &DeviceManager, cfg: &profiles::Config, id: &str) -> hidpp::Result<()> {
+    let Some(dp) = active_device_profile(cfg, id) else { return Ok(()) };
+    if !dp.dpi_stages.is_empty() || dp.report_rate_hz.is_some() {
+        manager.write_onboard_dpi(id, &dp.dpi_stages, dp.active_stage, dp.shift_stage, dp.report_rate_hz)?;
+    }
+    if let Some(ds) = cfg.settings.device_settings.get(id) {
+        manager.write_onboard_power(id, ds.inactivity_lighting_min, ds.auto_sleep_min)?;
+    }
+    let (assignments, macros) = device_assignments(cfg, id);
+    if !manager.sync_onboard_buttons(id, &assignments, &macros) {
+        return Err(hidpp::Error::other("the onboard button table was not written"));
     }
     let mut zones: Vec<(u8, [u8; 3], hidpp::features::LightEffect)> = Vec::new();
     for (zone, l) in &dp.lighting_zones {
@@ -1028,11 +1183,11 @@ pub fn write_profile_to_device(app: &tauri::AppHandle, device_id: &str) {
         };
         zones.push((z, rgb, fx));
     }
-    if !zones.is_empty() {
-        if let Err(e) = manager.write_onboard_lighting(device_id, &zones) {
-            log::warn!("{device_id}: onboard lighting not written: {e}");
-        }
+    if !zones.is_empty() && manager.onboard_leds_writable(id) {
+        manager.write_onboard_lighting(id, &zones)?;
     }
+    manager.mark_onboard_synced(id, onboard_fingerprint(cfg, id));
+    Ok(())
 }
 
 /// Installs the active profile's software lighting effects (screen sampler,
@@ -1138,11 +1293,8 @@ fn command_leds(commands: &apps::ApplicationCommands, overrides: &std::collectio
 /// brightness capped (low-battery mode). RAM only.
 fn write_profile_lighting(app: &tauri::AppHandle, device_id: &str, cap: Option<u8>) {
     let manager = app.state::<DeviceManager>();
-    let store = app.state::<Store>();
-    let cfg = store.get();
-    let Some(dp) = cfg.profiles.iter().find(|p| p.id == cfg.active_profile).and_then(|p| p.devices.get(device_id)) else {
-        return;
-    };
+    let cfg = app.state::<Store>().get();
+    let Some(dp) = active_device_profile(&cfg, device_id) else { return };
     // The animator owns the keys while an animation runs.
     if dp.lighting_zones.values().any(|l| l.effect == "animation") {
         return;
@@ -1159,6 +1311,16 @@ fn write_profile_lighting(app: &tauri::AppHandle, device_id: &str, cap: Option<u
         if let Err(e) = manager.set_per_key(device_id, &leds) {
             log::debug!("{device_id}: command lighting not written: {e}");
         }
+        return;
+    }
+    write_zone_lighting(&manager, &cfg, device_id, cap);
+}
+
+/// The lighting that needs nothing but the device. Animations and Command
+/// Lighting are left to the app.
+pub fn write_zone_lighting(manager: &DeviceManager, cfg: &profiles::Config, device_id: &str, cap: Option<u8>) {
+    let Some(dp) = active_device_profile(cfg, device_id) else { return };
+    if dp.lighting_zones.values().any(|l| l.effect == "animation" || l.effect == "commands") {
         return;
     }
     // Freestyle is the whole keyboard at once, not one zone.

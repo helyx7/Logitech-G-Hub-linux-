@@ -61,6 +61,7 @@ pub fn catalogue() -> Vec<DeviceSnapshot> {
                 wheel: false,
                 g_keys: 0,
                 m_keys: false,
+                ..Default::default()
             },
             battery: battery(74, ChargeStatus::Discharging),
             dpi: dpi(1600, 100, 25600, 50),
@@ -84,6 +85,7 @@ pub fn catalogue() -> Vec<DeviceSnapshot> {
                 wheel: false,
                 g_keys: 0,
                 m_keys: false,
+                ..Default::default()
             },
             battery: battery(100, ChargeStatus::Full),
             dpi: None,
@@ -107,6 +109,7 @@ pub fn catalogue() -> Vec<DeviceSnapshot> {
                 wheel: false,
                 g_keys: 0,
                 m_keys: false,
+                ..Default::default()
             },
             battery: battery(17, ChargeStatus::Discharging),
             dpi: None,
@@ -130,6 +133,7 @@ pub fn catalogue() -> Vec<DeviceSnapshot> {
                 wheel: false,
                 g_keys: 0,
                 m_keys: false,
+                ..Default::default()
             },
             battery: battery(100, ChargeStatus::ChargingFull),
             dpi: None,
@@ -153,6 +157,7 @@ pub fn catalogue() -> Vec<DeviceSnapshot> {
                 wheel: false,
                 g_keys: 0,
                 m_keys: false,
+                ..Default::default()
             },
             battery: None,
             dpi: None,
@@ -176,6 +181,7 @@ pub fn catalogue() -> Vec<DeviceSnapshot> {
                 wheel: false,
                 g_keys: 0,
                 m_keys: false,
+                ..Default::default()
             },
             battery: None,
             dpi: None,
@@ -199,6 +205,7 @@ pub fn catalogue() -> Vec<DeviceSnapshot> {
                 wheel: false,
                 g_keys: 0,
                 m_keys: false,
+                ..Default::default()
             },
             battery: None,
             dpi: None,

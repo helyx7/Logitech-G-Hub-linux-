@@ -54,6 +54,26 @@ const ERROR_SUB_ID_V1: u8 = 0x8f;
 const IO_TIMEOUT: Duration = Duration::from_millis(1000);
 /// How long we keep draining unrelated reports while waiting for our reply.
 const EXCHANGE_DEADLINE: Duration = Duration::from_millis(1500);
+/// How long discovery waits for a device to prove it is there.
+pub const DISCOVERY_DEADLINE: Duration = Duration::from_millis(200);
+/// The same over Bluetooth LE, where an idle device may skip connection
+/// events for up to half a second before it answers.
+const DISCOVERY_DEADLINE_BLE: Duration = Duration::from_millis(800);
+/// How long a receiver gets to refuse a slot; it takes 1 to 10 ms.
+const REFUSAL_DEADLINE: Duration = Duration::from_millis(25);
+/// How long a paired device gets to wake up and answer. An MX Master 4 behind
+/// a Bolt receiver takes about 700 ms.
+const WAKE_DEADLINE: Duration = Duration::from_millis(1000);
+/// Requests kept in flight by `call_batch`. A Bolt receiver refuses some from
+/// five on; three is as fast as four.
+const BATCH_WINDOW: u8 = 3;
+/// How long a batch waits for its next reply before giving up on the rest.
+const BATCH_QUIET: Duration = Duration::from_millis(400);
+/// Marks our pings; the device echoes it.
+const PING_MARKER: u8 = 0x5a;
+/// hidapi keeps its global errors in one unguarded string, so opening and
+/// enumerating take turns.
+pub(crate) static HIDAPI_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -352,6 +372,110 @@ pub struct Handle {
     /// False when the HID descriptor declares no short (`0x10`) report, as on
     /// Bluetooth Low Energy devices. Short requests are then sent as long ones.
     short_supported: bool,
+    /// Effect ids per lighting zone, which never change on a device.
+    pub(crate) zone_effects: HashMap<u8, Vec<u8>>,
+    /// When the device last sent something on its own. Over Bluetooth that
+    /// includes ordinary typing; only the time is kept, never the report.
+    pub last_input: Option<Instant>,
+}
+
+/// Opens a hidraw node for non-blocking reads.
+fn open_hidraw(api: &HidApi, path: &str) -> Result<HidDevice> {
+    let cpath = std::ffi::CString::new(path).map_err(|_| Error::other("hid path contained a NUL byte"))?;
+    let _turn = HIDAPI_LOCK.lock();
+    let device = api.open_path(&cpath)?;
+    device.set_blocking_mode(false)?;
+    Ok(device)
+}
+
+fn ping_request(device_index: u8) -> Packet {
+    Packet::request(
+        ReportKind::Short,
+        device_index,
+        features::root::INDEX,
+        features::root::FN_GET_PROTOCOL_VERSION,
+        &[0x00, 0x00, PING_MARKER],
+    )
+}
+
+/// The protocol version in a ping reply, or `None` for any other packet.
+fn ping_version(reply: &Packet) -> Option<(u8, u8)> {
+    let ours = reply.feature_index == features::root::INDEX
+        && reply.func_and_sw == (features::root::FN_GET_PROTOCOL_VERSION << 4 | SOFTWARE_ID);
+    (ours && reply.param(2) == PING_MARKER).then(|| (reply.param(0), reply.param(1)))
+}
+
+/// Pings a receiver's slots and returns the ones that answered, with their
+/// protocol version.
+///
+/// The receiver itself refuses a slot with no reachable device, within a few
+/// milliseconds. One that stays silent holds a paired device that is waking
+/// up, so only those are waited for, all at the same time.
+pub fn ping_slots(api: &HidApi, path: &str, slots: &[u8]) -> Result<Vec<(u8, (u8, u8))>> {
+    if slots.is_empty() {
+        return Ok(Vec::new());
+    }
+    let device = open_hidraw(api, path)?;
+    let mut pending: Vec<u8> = Vec::new();
+    let mut alive = Vec::new();
+    for slot in slots {
+        // One at a time: receivers drop refusals when asked in a burst.
+        device.write(&ping_request(*slot).to_bytes())?;
+        pending.push(*slot);
+        collect_pings(&device, &mut pending, &mut alive, REFUSAL_DEADLINE, |pending| !pending.contains(slot))?;
+    }
+    collect_pings(&device, &mut pending, &mut alive, WAKE_DEADLINE, |pending| pending.is_empty())?;
+    alive.sort_unstable();
+    Ok(alive)
+}
+
+/// Reads ping replies until `done` or `limit`, moving the slots that answered
+/// from `pending` to `alive` and dropping the refused ones.
+fn collect_pings(
+    device: &HidDevice,
+    pending: &mut Vec<u8>,
+    alive: &mut Vec<(u8, (u8, u8))>,
+    limit: Duration,
+    done: impl Fn(&[u8]) -> bool,
+) -> Result<()> {
+    let deadline = Instant::now() + limit;
+    let mut buf = [0u8; VERY_LONG_LEN];
+    while !done(pending) {
+        let left = deadline.saturating_duration_since(Instant::now()).as_millis() as i32;
+        if left <= 0 {
+            break;
+        }
+        let n = device.read_timeout(&mut buf, left)?;
+        let Some(reply) = Packet::parse(&buf[..n]) else { continue };
+        if !pending.contains(&reply.device_index) {
+            continue;
+        }
+        if let Some(version) = ping_version(&reply) {
+            alive.push((reply.device_index, version));
+        } else if !is_ping_refusal(&reply) {
+            continue;
+        }
+        pending.retain(|s| *s != reply.device_index);
+    }
+    Ok(())
+}
+
+/// Which request in flight (function and software id, position) a packet
+/// answers, whether with data or with an error.
+fn batch_match(reply: &Packet, feature_index: u8, in_flight: &[(u8, usize)]) -> Option<usize> {
+    let (index, func_and_sw) = if reply.is_error_reply() {
+        (reply.errored_feature_index(), reply.param(0))
+    } else {
+        (reply.feature_index, reply.func_and_sw)
+    };
+    in_flight.iter().position(|(f, _)| index == feature_index && *f == func_and_sw)
+}
+
+/// An error reply to our own ping, not to another program's request.
+fn is_ping_refusal(reply: &Packet) -> bool {
+    reply.is_error_reply()
+        && reply.errored_feature_index() == features::root::INDEX
+        && reply.param(0) == (features::root::FN_GET_PROTOCOL_VERSION << 4 | SOFTWARE_ID)
 }
 
 /// Notifications older than this are dropped rather than replayed late.
@@ -360,15 +484,34 @@ const MAX_QUEUED_EVENTS: usize = 64;
 impl Handle {
     /// Opens the HID++ endpoint described by `address`.
     pub fn open(api: &HidApi, address: DeviceAddress) -> Result<Self> {
-        let cpath = std::ffi::CString::new(address.path.as_str())
-            .map_err(|_| Error::other("hid path contained a NUL byte"))?;
-        let device = api.open_path(&cpath)?;
-        device.set_blocking_mode(false)?;
+        let mut handle = Self::open_silent(api, address)?;
+        handle.protocol_version = handle.ping().unwrap_or((0, 0));
+        Ok(handle)
+    }
+
+    /// Opens an endpoint and proves the device answers, without the long wait
+    /// `open` gives a silent one. Fails with [`Error::Timeout`] then.
+    pub fn open_for_discovery(api: &HidApi, address: DeviceAddress) -> Result<Self> {
+        let mut handle = Self::open_silent(api, address)?;
+        handle.protocol_version = handle.ping_fast()?;
+        Ok(handle)
+    }
+
+    /// Opens an endpoint already known to answer with `version`.
+    pub fn open_known(api: &HidApi, address: DeviceAddress, version: (u8, u8)) -> Result<Self> {
+        let mut handle = Self::open_silent(api, address)?;
+        handle.protocol_version = version;
+        Ok(handle)
+    }
+
+    /// Opens the node without sending anything.
+    fn open_silent(api: &HidApi, address: DeviceAddress) -> Result<Self> {
+        let device = open_hidraw(api, &address.path)?;
         // Unknown descriptor (not hidraw, unreadable): keep the old behaviour.
         let short_supported = report_ids(&address.path)
             .map(|ids| ids.contains(&REPORT_ID_SHORT))
             .unwrap_or(true);
-        let mut handle = Handle {
+        Ok(Handle {
             device,
             address,
             feature_cache: HashMap::new(),
@@ -376,26 +519,34 @@ impl Handle {
             protocol_version: (0, 0),
             events: std::collections::VecDeque::new(),
             short_supported,
-        };
-        handle.protocol_version = handle.ping().unwrap_or((0, 0));
-        Ok(handle)
+            zone_effects: HashMap::new(),
+            last_input: None,
+        })
     }
 
     /// Root feature function 1: returns the HID++ protocol version and proves the
     /// device index is actually alive (a sleeping wireless device will time out).
     pub fn ping(&mut self) -> Result<(u8, u8)> {
-        const MARKER: u8 = 0x5a;
-        let reply = self.exchange(Packet::request(
-            ReportKind::Short,
-            self.address.device_index,
-            features::root::INDEX,
-            features::root::FN_GET_PROTOCOL_VERSION,
-            &[0x00, 0x00, MARKER],
-        ))?;
-        if reply.param(2) != MARKER {
-            return Err(Error::Malformed);
-        }
-        Ok((reply.param(0), reply.param(1)))
+        self.ping_within(EXCHANGE_DEADLINE)
+    }
+
+    /// [`Handle::ping`] with the short discovery deadline.
+    pub fn ping_fast(&mut self) -> Result<(u8, u8)> {
+        let ble = !self.short_supported;
+        self.ping_within(if ble { DISCOVERY_DEADLINE_BLE } else { DISCOVERY_DEADLINE })
+    }
+
+    fn ping_within(&mut self, limit: Duration) -> Result<(u8, u8)> {
+        let reply = self.exchange_within(ping_request(self.address.device_index), limit)?;
+        ping_version(&reply).ok_or(Error::Malformed)
+    }
+
+    /// Writes a request whose reply never comes, such as a host switch.
+    pub fn send(&mut self, feature_index: u8, function_id: u8, params: &[u8]) -> Result<()> {
+        let kind = if self.short_supported { ReportKind::Short } else { ReportKind::Long };
+        let request = Packet::request(kind, self.address.device_index, feature_index, function_id, params);
+        self.device.write(&request.to_bytes())?;
+        Ok(())
     }
 
     /// Resolves a feature id to its runtime index, caching the result.
@@ -432,6 +583,86 @@ impl Handle {
         Ok(self.feature_cache.get(&feature_id).map(|(_, v)| *v).unwrap_or(0))
     }
 
+    /// Looks up many features at once, so the calls to `feature_index` that
+    /// follow find them cached. Whatever goes unanswered is left to those.
+    pub fn prefetch_features(&mut self, ids: &[u16]) -> Result<()> {
+        let wanted: Vec<u16> = ids
+            .iter()
+            .copied()
+            .filter(|id| !self.feature_cache.contains_key(id) && !self.unsupported.contains(id))
+            .collect();
+        let params: Vec<Vec<u8>> = wanted.iter().map(|id| id.to_be_bytes().to_vec()).collect();
+        let replies = self.call_batch(features::root::INDEX, features::root::FN_GET_FEATURE, &params)?;
+        for (id, reply) in wanted.into_iter().zip(replies) {
+            match reply {
+                Some(r) if r.param(0) != 0 => {
+                    self.feature_cache.insert(id, (r.param(0), r.param(2)));
+                }
+                Some(_) => {
+                    self.unsupported.insert(id);
+                }
+                None => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Sends one request per entry of `params` to the same function, a few at
+    /// a time, which saves most of the radio's round trips. For reads only.
+    /// `None` marks a request that was refused or not answered.
+    fn call_batch(&mut self, feature_index: u8, function_id: u8, params: &[Vec<u8>]) -> Result<Vec<Option<Packet>>> {
+        let mut replies: Vec<Option<Packet>> = vec![None; params.len()];
+        // Each request in flight has its own software id, to match its reply.
+        let mut free: Vec<u8> = (0..BATCH_WINDOW).map(|i| SOFTWARE_ID - i).collect();
+        let mut in_flight: Vec<(u8, usize)> = Vec::new();
+        let mut next = 0;
+        let mut heard = Instant::now();
+        let mut buf = [0u8; VERY_LONG_LEN];
+        self.drain();
+        while next < params.len() || !in_flight.is_empty() {
+            while next < params.len() && !free.is_empty() {
+                let func_and_sw = function_id << 4 | free.pop().expect("not empty");
+                let kind = if self.short_supported { ReportKind::Short } else { ReportKind::Long };
+                let mut request = Packet::request(kind, self.address.device_index, feature_index, function_id, &params[next]);
+                request.func_and_sw = func_and_sw;
+                self.device.write(&request.to_bytes()).map_err(|e| match e {
+                    HidError::HidApiError { .. } => Error::NotConnected,
+                    other => Error::Hid(other),
+                })?;
+                in_flight.push((func_and_sw, next));
+                next += 1;
+            }
+            let left = BATCH_QUIET.saturating_sub(heard.elapsed()).as_millis() as i32;
+            if left == 0 {
+                break;
+            }
+            let n = self.device.read_timeout(&mut buf, left)?;
+            if n == 0 {
+                continue;
+            }
+            let Some(reply) = Packet::parse(&buf[..n]).filter(|p| p.device_index == self.address.device_index) else {
+                self.queue_if_event(&buf[..n]);
+                continue;
+            };
+            let Some(at) = batch_match(&reply, feature_index, &in_flight) else {
+                self.queue_if_event(&buf[..n]);
+                continue;
+            };
+            let (func_and_sw, request) = in_flight.swap_remove(at);
+            if !reply.is_error_reply() {
+                replies[request] = Some(reply);
+            }
+            free.push(func_and_sw & 0x0f);
+            heard = Instant::now();
+        }
+        Ok(replies)
+    }
+
+    /// The index of a feature that was already looked up; sends nothing.
+    pub fn known_index(&self, feature_id: u16) -> Option<u8> {
+        self.feature_cache.get(&feature_id).map(|(index, _)| *index)
+    }
+
     pub fn supports(&mut self, feature_id: u16) -> bool {
         self.feature_index(feature_id).is_ok()
     }
@@ -446,9 +677,13 @@ impl Handle {
 
         let mut out = Vec::with_capacity(count as usize + 1);
         out.push((features::root::ID, 0u8, 0u8));
-        for i in 1..=count {
-            let reply =
-                self.call(idx, features::feature_set::FN_GET_FEATURE_ID, &[i], ReportKind::Short)?;
+        let params: Vec<Vec<u8>> = (1..=count).map(|i| vec![i]).collect();
+        let replies = self.call_batch(idx, features::feature_set::FN_GET_FEATURE_ID, &params)?;
+        for (i, reply) in (1..=count).zip(replies) {
+            let reply = match reply {
+                Some(reply) => reply,
+                None => self.call(idx, features::feature_set::FN_GET_FEATURE_ID, &[i], ReportKind::Short)?,
+            };
             let id = reply.param_u16(0);
             let ftype = reply.param(2);
             let version = reply.param(3);
@@ -499,7 +734,11 @@ impl Handle {
     /// Replies are correlated on `(device_index, feature_index, function|software id)`.
     /// Anything else — notifications, traffic for a sibling device on the same
     /// receiver — is discarded, so an idle mouse moving does not desync us.
-    pub fn exchange(&mut self, mut request: Packet) -> Result<Packet> {
+    pub fn exchange(&mut self, request: Packet) -> Result<Packet> {
+        self.exchange_within(request, EXCHANGE_DEADLINE)
+    }
+
+    fn exchange_within(&mut self, mut request: Packet, limit: Duration) -> Result<Packet> {
         if request.kind == ReportKind::Short && !self.short_supported {
             request = request.into_long();
         }
@@ -514,7 +753,7 @@ impl Handle {
             other => Error::Hid(other),
         })?;
 
-        let deadline = Instant::now() + EXCHANGE_DEADLINE;
+        let deadline = Instant::now() + limit;
         let mut buf = [0u8; VERY_LONG_LEN];
         while Instant::now() < deadline {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -524,6 +763,7 @@ impl Handle {
                 continue;
             }
             let Some(reply) = Packet::parse(&buf[..n]) else {
+                self.last_input = Some(Instant::now());
                 continue;
             };
             if reply.device_index != request.device_index {
@@ -575,13 +815,17 @@ impl Handle {
 
     /// Keeps a notification for `poll_events`; replies and errors are not events.
     fn queue_if_event(&mut self, raw: &[u8]) {
-        if let Some(p) = Packet::parse(raw) {
-            if p.is_notification() && !p.is_error_reply() && p.device_index == self.address.device_index {
-                if self.events.len() >= MAX_QUEUED_EVENTS {
-                    self.events.pop_front();
-                }
-                self.events.push_back(p);
+        let Some(p) = Packet::parse(raw) else {
+            // Not HID++: over Bluetooth, a key or pointer report.
+            self.last_input = Some(Instant::now());
+            return;
+        };
+        if p.is_notification() && !p.is_error_reply() && p.device_index == self.address.device_index {
+            if self.events.len() >= MAX_QUEUED_EVENTS {
+                self.events.pop_front();
             }
+            self.last_input = Some(Instant::now());
+            self.events.push_back(p);
         }
     }
 
@@ -853,6 +1097,31 @@ mod tests {
         assert_eq!(p.function_id(), 0x0b);
         assert_eq!(p.software_id(), SOFTWARE_ID);
         assert!(!p.is_notification());
+    }
+
+    #[test]
+    fn ping_replies_are_told_from_other_traffic() {
+        let reply = Packet::parse(&[REPORT_ID_SHORT, 0x02, 0x00, 0x1a, 0x04, 0x05, PING_MARKER]).unwrap();
+        assert_eq!(ping_version(&reply), Some((4, 5)));
+        // Another program's ping (software id 0xb) and an error are not ours.
+        let other = Packet::parse(&[REPORT_ID_SHORT, 0x02, 0x00, 0x1b, 0x04, 0x05, PING_MARKER]).unwrap();
+        assert_eq!(ping_version(&other), None);
+        let empty_slot = Packet::parse(&[REPORT_ID_SHORT, 0x03, 0x8f, 0x00, 0x1a, 0x08, 0x00]).unwrap();
+        assert_eq!(ping_version(&empty_slot), None);
+        assert!(is_ping_refusal(&empty_slot));
+        // The refusal of another program's ping says nothing about ours.
+        let theirs = Packet::parse(&[REPORT_ID_SHORT, 0x03, 0x8f, 0x00, 0x11, 0x08, 0x00]).unwrap();
+        assert!(!is_ping_refusal(&theirs));
+    }
+
+    #[test]
+    fn batched_replies_go_to_their_own_request() {
+        let in_flight = [(0x0a, 0), (0x09, 1), (0x08, 2)];
+        let hit = |raw: &[u8]| batch_match(&Packet::parse(raw).unwrap(), 0, &in_flight);
+        assert_eq!(hit(&[REPORT_ID_SHORT, 0x02, 0x00, 0x08, 0x0d, 0x00, 0x05]), Some(2), "answered out of order");
+        assert_eq!(hit(&[REPORT_ID_SHORT, 0x02, 0x8f, 0x00, 0x09, 0x04, 0x00]), Some(1), "refused");
+        assert_eq!(hit(&[REPORT_ID_SHORT, 0x02, 0x00, 0x0c, 0x0d, 0x00, 0x05]), None, "another program's");
+        assert_eq!(hit(&[REPORT_ID_SHORT, 0x02, 0x07, 0x09, 0x0d, 0x00, 0x05]), None, "another feature");
     }
 
     #[test]

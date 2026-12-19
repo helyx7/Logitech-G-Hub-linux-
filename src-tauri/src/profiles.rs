@@ -332,6 +332,57 @@ pub struct DeviceSettings {
     /// Swap primary and secondary click.
     #[serde(default)]
     pub left_handed: bool,
+    // The rest is for MX devices. `None` leaves the device as it is.
+    #[serde(default)]
+    pub backlight_enabled: Option<bool>,
+    #[serde(default)]
+    pub backlight_level: Option<u8>,
+    /// `auto` | `manual` | `alwaysOn` | `off`
+    #[serde(default)]
+    pub backlight_mode: Option<String>,
+    /// Minutes until the backlight fades; 15 on an MX Keys S unless set.
+    #[serde(default)]
+    pub backlight_timeout_min: Option<u16>,
+    /// Minutes the device is kept awake after its last use; 0 = off.
+    #[serde(default)]
+    pub keep_alive_min: Option<u16>,
+    #[serde(default)]
+    pub fn_inversion: Option<bool>,
+    /// Whether a fast spin releases the ratchet.
+    #[serde(default)]
+    pub smart_shift_active: Option<bool>,
+    /// `ratchet` | `freespin`
+    #[serde(default)]
+    pub smart_shift_wheel_mode: Option<String>,
+    /// 1-50, the spin speed that releases the ratchet.
+    #[serde(default)]
+    pub smart_shift_threshold: Option<u8>,
+    #[serde(default)]
+    pub hires_wheel: Option<bool>,
+    #[serde(default)]
+    pub invert_scroll: Option<bool>,
+    #[serde(default)]
+    pub thumb_wheel_invert: Option<bool>,
+    #[serde(default)]
+    pub haptic_enabled: Option<bool>,
+    /// 0-100
+    #[serde(default)]
+    pub haptic_level: Option<u8>,
+}
+
+/// Backlight and keep-alive minutes of an MX Keys S nobody has configured;
+/// its own firmware goes dark after 5.
+const MX_KEYS_S_MINUTES: u16 = 15;
+
+impl DeviceSettings {
+    /// Fills in the defaults of the model behind these product ids.
+    pub fn with_model_defaults(mut self, product_ids: &[u16]) -> Self {
+        if product_ids.contains(&crate::hidpp::registry::MX_KEYS_S) {
+            self.backlight_timeout_min.get_or_insert(MX_KEYS_S_MINUTES);
+            self.keep_alive_min.get_or_insert(MX_KEYS_S_MINUTES);
+        }
+        self
+    }
 }
 
 fn default_low_threshold() -> u8 {
@@ -436,6 +487,23 @@ impl Store {
         Store { path, config: Mutex::new(config), write_lock: Mutex::new(()), write_blocked }
     }
 
+    /// An empty config that is never loaded from the user's own.
+    #[cfg(test)]
+    pub fn scratch(path: PathBuf) -> Self {
+        Store { path, config: Mutex::new(Config::default()), write_lock: Mutex::new(()), write_blocked: None }
+    }
+
+    /// Takes over what another process saved. An unreadable file leaves the
+    /// current config in place.
+    pub fn reload(&self) {
+        match fs::read_to_string(&self.path).map(|t| serde_json::from_str::<Config>(&t)) {
+            Ok(Ok(cfg)) => *self.config.lock() = cfg,
+            Ok(Err(e)) => log::warn!("config not reloaded: {e}"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => log::warn!("config not reloaded: {e}"),
+        }
+    }
+
     pub fn get(&self) -> Config {
         self.config.lock().clone()
     }
@@ -527,6 +595,29 @@ mod tests {
         assert_eq!(other.game_mode_keys, Some(vec![0x39]));
         // Unlocked features stay per profile.
         assert!(other.dpi_stages.is_empty());
+    }
+
+    #[test]
+    fn mx_keys_s_defaults_to_fifteen_minutes() {
+        let keys = DeviceSettings::default().with_model_defaults(&[0xb378]);
+        assert_eq!((keys.backlight_timeout_min, keys.keep_alive_min), (Some(15), Some(15)));
+        // The user's own choice, 0 included, wins.
+        let off = DeviceSettings { keep_alive_min: Some(0), ..Default::default() }.with_model_defaults(&[0xb378]);
+        assert_eq!(off.keep_alive_min, Some(0));
+        let mouse = DeviceSettings::default().with_model_defaults(&[0xb042]);
+        assert_eq!(mouse, DeviceSettings::default());
+    }
+
+    #[test]
+    fn device_settings_use_the_contract_names() {
+        let json = r#"{"backlightMode":"alwaysOn","keepAliveMin":0,"smartShiftWheelMode":"freespin","hapticLevel":null}"#;
+        let s: DeviceSettings = serde_json::from_str(json).unwrap();
+        assert_eq!(s.backlight_mode.as_deref(), Some("alwaysOn"));
+        assert_eq!((s.keep_alive_min, s.haptic_level, s.hires_wheel), (Some(0), None, None));
+        let out = serde_json::to_value(&s).unwrap();
+        for key in ["backlightTimeoutMin", "fnInversion", "invertScroll", "thumbWheelInvert", "hapticEnabled"] {
+            assert!(out.get(key).is_some(), "{key}");
+        }
     }
 
     #[test]

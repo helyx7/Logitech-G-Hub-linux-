@@ -62,6 +62,9 @@ const fn rcv(product_id: u16, name: &'static str) -> KnownDevice {
     KnownDevice { product_id, name, kind: DeviceKind::Receiver, receiver: true }
 }
 
+/// Gets a 15 minute backlight and keep-alive unless the user says otherwise.
+pub const MX_KEYS_S: u16 = 0xb378;
+
 /// Curated subset of the Logitech G catalogue. Extend freely — nothing else
 /// depends on an entry existing.
 pub static KNOWN_DEVICES: &[KnownDevice] = &[
@@ -104,6 +107,7 @@ pub static KNOWN_DEVICES: &[KnownDevice] = &[
     dev(0x4086, "G903 LIGHTSPEED", DeviceKind::Mouse),
     dev(0x4093, "PRO X SUPERLIGHT", DeviceKind::Mouse),
     dev(0x4099, "G502 X PLUS", DeviceKind::Mouse),
+    dev(0xb042, "MX MASTER 4", DeviceKind::Mouse),
 
     // ---- Keyboards -------------------------------------------------------
     dev(0xc32b, "G910 ORION SPARK", DeviceKind::Keyboard),
@@ -120,6 +124,7 @@ pub static KNOWN_DEVICES: &[KnownDevice] = &[
     dev(0x407c, "G915 LIGHTSPEED", DeviceKind::Keyboard),
     dev(0xc359, "G915 X", DeviceKind::Keyboard),
     dev(0x4097, "PRO X 60", DeviceKind::Keyboard),
+    dev(MX_KEYS_S, "MX KEYS S", DeviceKind::Keyboard),
 
     // ---- Headsets --------------------------------------------------------
     dev(0x0a5b, "G933 ARTEMIS SPECTRUM", DeviceKind::Headset),
@@ -177,6 +182,8 @@ mod tests {
         assert_eq!(name_for(0xc08b), Some("G502 HERO"));
         assert_eq!(kind_for(0xc901), Some(DeviceKind::Light));
         assert_eq!(name_for(0xffff), None);
+        assert_eq!((name_for(0xb042), kind_for(0xb042)), (Some("MX MASTER 4"), Some(DeviceKind::Mouse)));
+        assert_eq!((name_for(0xb378), kind_for(0xb378)), (Some("MX KEYS S"), Some(DeviceKind::Keyboard)));
     }
 
     #[test]
