@@ -21,11 +21,17 @@ Each command has a short explanation. Copy them one at a time into a terminal.
 Linux. It talks to your devices the same way G HUB does on Windows (over HID++ 2.0).
 
 **What works.** Logitech G gaming mice, keyboards, headsets and racing wheels, wired, over
-Bluetooth, or through a LIGHTSPEED / Unifying / Bolt receiver. It was tested most on a
-G502 LIGHTSPEED and a G923 wheel. Other HID++ 2.0 devices work for the features they report.
+Bluetooth, or through a LIGHTSPEED / Unifying / Bolt receiver — plus Logitech MX devices
+over Bluetooth: the **MX Master 4** (SmartShift, Hi-Res scroll and thumb wheel, haptics,
+Easy-Switch between hosts, remappable buttons) and the **MX Keys S** (backlight with its
+15-minute auto-off timeout, Fn-lock, Easy-Switch, remappable keys). Tested on a G502
+LIGHTSPEED, a G502 X PLUS (front and side renders, on-board flash-sync on exit), an
+MX Master 4, an MX Keys S and a G923 wheel. Other HID++ 2.0 devices work for the features
+they report.
 
-**What it is not.** It does not replace *Logi Options+* (MX Master, MX Keys, ...). For those,
-use [Solaar](https://github.com/pwr-Solaar/Solaar): `sudo pacman -S solaar`.
+**What it is not.** Not a full replacement for *Logi Options+*: MX devices get their HID++
+features, but not Options+-only extras like Flow. For those, use
+[Solaar](https://github.com/pwr-Solaar/Solaar): `sudo pacman -S solaar`.
 
 **Close other tools first.** Solaar, Piper or `ratbagd` can talk to the same device at the
 same time and fight with OpenGHub. Quit them while you use it.
@@ -88,6 +94,10 @@ All `logitech` commands:
 | `logitech --wait` | Opens it in the terminal and shows its messages (for errors) |
 | `logitech update` | Updates everything and reinstalls (see [Update](#7-update)) |
 | `logitech images` | Downloads pictures for the connected devices |
+| `logitech daemon …` | Runs OpenGHub headless as a background service (see [section 6](#6-keep-it-working-without-the-app)) |
+
+The app starts fast: the device scan finishes in under 0.5 s, and the window opens from
+cache while the scan runs.
 
 ## 4. First launch: device access
 
@@ -106,6 +116,8 @@ All `logitech` commands:
 | Remap a button | Device → **Assignments**: drag a key, action or macro onto a button. G-Shift gives each button a second action. |
 | Record a macro | Device → **Assignments** → **Macros** group |
 | Change RGB | Device → **LIGHTSYNC**: fixed, breathing, colour cycle, screen or music sync |
+| Tame the MX Master 4 wheel | Device → **SmartShift** and **Hi-Res scroll**: wheel switches between stepped and free-spin on its own; the thumb wheel, haptics and Easy-Switch button are configured here too |
+| Keep the MX Keys S backlight on | Its backlight auto-offs after 15 minutes; OpenGHub keeps a keep-alive alive while you type, and **Fn-lock** and Easy-Switch live in the device settings |
 | Use different settings per game | **Profiles**: link a profile to a game. It switches on its own when the game starts. |
 | Bring my Windows settings | **Settings → Import profiles from settings.db**. Copy that file from `%LOCALAPPDATA%\LGHUB\` on your Windows PC first. |
 | Set up a racing wheel | Device → **Steering Wheel** and **Pedals**: range, force feedback, curves. See [wheels.md](wheels.md). |
@@ -121,6 +133,23 @@ operating systems and on other PCs.
 Software-only features need the app running in the tray: screen/music lighting, per-game
 profile switching, and Lua scripts. In on-board mode, software lighting effects fall back to
 a fixed colour on the device.
+
+### Run it in the background
+
+On-board memory covers DPI, lighting and buttons. For the software-only features above —
+and to have everything re-applied at every login — run OpenGHub headless as a background
+service:
+
+```sh
+logitech daemon enable      # start now and at every login
+logitech daemon status      # check it (status is the default action)
+logitech daemon disable     # stop it and remove it from login
+```
+
+`logitech daemon` wraps `systemctl --user … openghub-daemon.service`: the app scans your
+devices, writes settings and keeps them current with no window open, across closing the
+app and across reboots. `start`, `stop` and `restart` work too. Read its log with
+`journalctl --user -u openghub-daemon`.
 
 ## 7. Update
 
@@ -140,6 +169,8 @@ unsaved edits in the repository or if the original project's changes clash with 
 repository's. The message tells you what to do.
 
 Options: `logitech update --no-upstream` skips step 2, `--no-push` skips step 3.
+
+If the background daemon is running, the update restarts it with the new version.
 
 **Not your own repository?** Steps 2 and 3 only work for the owner of the GitHub repository.
 If you cloned someone else's copy, `logitech update` sees you have no push access and skips
@@ -186,6 +217,7 @@ More detail: [permissions.md](permissions.md), [hidpp.md](hidpp.md),
 ## 9. Uninstall
 
 ```sh
+logitech daemon disable          # stop the background service, if you enabled one
 sudo pacman -R openghub-local    # removes the app and its udev rule (openghub-bin if you used that)
 rm -f ~/.local/bin/logitech      # removes the terminal shortcut
 ```
