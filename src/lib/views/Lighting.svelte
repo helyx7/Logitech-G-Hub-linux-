@@ -637,7 +637,7 @@
       <div class="bl-card">
         <div class="field">
           <span class="label">Backlight timeout</span>
-          <div class="select">
+          <div class="bl-select">
             <select
               value={bl.backlightTimeoutMin ?? 15}
               onchange={(e) => saveBacklight({ backlightTimeoutMin: Number(e.currentTarget.value) })}
@@ -652,7 +652,7 @@
 
         <div class="field">
           <span class="label">Keep awake (prevents 5-min sleep)</span>
-          <div class="select">
+          <div class="bl-select">
             <select
               value={bl.keepAliveMin ?? 15}
               onchange={(e) => saveBacklight({ keepAliveMin: Number(e.currentTarget.value) })}
@@ -1041,6 +1041,60 @@
     border-radius: var(--radius);
     background: var(--surface-2);
     border: 1px solid var(--line);
+  }
+
+  .bl-card :global(.segmented) {
+    align-self: stretch;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .bl-card :global(.segment) {
+    padding: 7px 10px;
+    text-align: center;
+  }
+
+  .bl-select {
+    position: relative;
+    display: flex;
+    align-items: center;
+    width: 100%;
+  }
+
+  .bl-select select {
+    appearance: none;
+    width: 100%;
+    height: 36px;
+    padding: 0 32px 0 12px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    background: var(--surface-3);
+    font-family: var(--font);
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+    cursor: pointer;
+    transition: border-color 120ms var(--ease);
+  }
+
+  .bl-select select:hover {
+    border-color: var(--line-strong);
+  }
+
+  .bl-select select:focus {
+    outline: none;
+    border-color: var(--cyan);
+  }
+
+  .bl-select option {
+    background: #161616;
+  }
+
+  .bl-select :global(svg) {
+    position: absolute;
+    right: 10px;
+    pointer-events: none;
+    color: var(--text-dim);
   }
 
   .bl-stage {

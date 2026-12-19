@@ -758,8 +758,8 @@
     layoutView ? layoutView.width / layoutView.height : renderLayout ? renderLayout.aspect : 0.6,
   );
   const imgRect = $derived.by(() => {
-    const availW = boxW * (keycapMode ? 0.92 : 0.52);
-    const availH = boxH * (keycapMode ? 0.66 : 0.76);
+    const availW = boxW * (keycapMode ? 0.96 : 0.52);
+    const availH = boxH * (keycapMode ? 0.88 : 0.76);
     let w: number, h: number;
     if (imgAspect > availW / Math.max(1, availH)) {
       w = availW;

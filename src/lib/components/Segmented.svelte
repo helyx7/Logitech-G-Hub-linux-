@@ -37,9 +37,11 @@
 <style>
   .segmented {
     display: inline-flex;
+    align-self: flex-start;
     padding: 3px;
     border-radius: var(--radius-sm);
     background: var(--surface-2);
+    border: 1px solid var(--line);
     gap: 3px;
   }
 
