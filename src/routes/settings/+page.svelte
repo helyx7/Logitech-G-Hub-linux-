@@ -23,6 +23,16 @@
     }
   }
   let pollSeconds = $state(60);
+  let daemon = $state<import("$lib/types").DaemonStatus | null>(null);
+
+  async function toggleDaemon(on: boolean) {
+    try {
+      daemon = await api.setDaemonService(on);
+    } catch (e) {
+      ui.toast(api.errorMessage(e), "error", 6000);
+      daemon = await api.getDaemonStatus().catch(() => daemon);
+    }
+  }
   let ghubCache = $state<import("$lib/types").GhubCacheInfo | null>(null);
   let importing = $state(false);
   let fetching = $state(false);
@@ -33,6 +43,7 @@
     autostart = await api.getAutostart().catch(() => null);
     pollSeconds = configStore.settings.batteryPollSeconds;
     ghubCache = await api.getGhubCacheInfo().catch(() => null);
+    daemon = await api.getDaemonStatus().catch(() => null);
   });
 
   /** Lets the user point at their own G HUB ProgramData folder. */
@@ -174,6 +185,24 @@ KERNEL=="hidraw*", ATTRS{idVendor}=="046d", TAG+="uaccess"`;
       description="Push each device's saved lighting when the active profile changes."
       onchange={(v) => save({ illuminationFollowsProfile: v })}
     />
+  </section>
+
+  <section class="card panel">
+    <h2 class="section-title">Persistence &amp; background service</h2>
+    <p class="lede">
+      Devices with onboard memory keep their settings themselves. Others, such as the MX range,
+      need the background service to re-apply them after a reboot or wake, with OpenGHub closed.
+    </p>
+    {#if daemon}
+      <Toggle
+        checked={daemon.serviceEnabled}
+        label="Background service"
+        description={daemon.running ? "Running now." : "Not running."}
+        onchange={toggleDaemon}
+      />
+    {:else}
+      <p class="lede">Service status unavailable.</p>
+    {/if}
   </section>
 
   <section class="card panel">

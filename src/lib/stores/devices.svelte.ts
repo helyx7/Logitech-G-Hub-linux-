@@ -17,17 +17,29 @@ class DeviceStore {
   emptyReason = $state<EmptyReason | null>(null);
   loading = $state(true);
   lastRefresh = $state<number>(0);
+  /** A live scan is running; cached devices may already be on screen. */
+  syncing = $state(false);
 
   #subscribed = false;
 
+  /** Paints the last known devices while the live scan runs. True on a hit. */
+  async loadCached(): Promise<boolean> {
+    const cached = await api.getCachedDevices().catch(() => []);
+    // A live answer that got here first wins.
+    if (this.lastRefresh === 0 && cached.length) this.devices = cached;
+    return this.devices.length > 0;
+  }
+
   async load(refresh = true) {
     this.loading = true;
+    this.syncing = true;
     try {
       this.apply(await api.getConnectedDevices(refresh));
     } catch (e) {
       this.error = api.errorMessage(e);
     } finally {
       this.loading = false;
+      this.syncing = false;
     }
   }
 

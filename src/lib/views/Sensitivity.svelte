@@ -25,6 +25,15 @@
   let activeStage = $state(0);
   let shiftStage = $state<number | null>(null);
   let busy = $state(false);
+  let synced = $state(false);
+  let syncedTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function confirmSynced() {
+    if (!device.capabilities.onboardMemory) return;
+    synced = true;
+    clearTimeout(syncedTimer);
+    syncedTimer = setTimeout(() => (synced = false), 2500);
+  }
 
   /** Which device the editor below has been seeded for. */
   let seededFor = $state<string | null>(null);
@@ -109,6 +118,7 @@
         stages = stages.map((s, i) => (i === activeStage ? state.current : s));
       }
       await persist();
+      confirmSynced();
     } catch (e) {
       ui.toast(`Could not set DPI: ${api.errorMessage(e)}`, "error");
       await deviceStore.refreshDevice(device.id).catch(() => {});
@@ -123,6 +133,7 @@
       await deviceStore.setReportRate(device.id, hz);
       const profile = configStore.deviceProfile(device.id);
       await configStore.saveDeviceProfile(device.id, { ...profile, reportRateHz: hz });
+      confirmSynced();
     } catch (e) {
       ui.toast(`Could not set report rate: ${api.errorMessage(e)}`, "error");
     } finally {
@@ -137,6 +148,7 @@
 <DeviceWorkspace title="Sensitivity (DPI)" stageAlign="top">
   {#snippet panel()}
     <ProfileLock deviceId={device.id} feature="dpi" />
+    {#if synced}<p class="synced" role="status">✓ Synced to device</p>{/if}
     <p class="copy">
       DPI is the speed of your mouse on the screen. Use DPI buttons on your mouse to quickly
       change the DPI speed.
@@ -241,6 +253,11 @@
 </DeviceWorkspace>
 
 <style>
+  .synced {
+    font-size: 11.5px;
+    color: var(--success);
+  }
+
   .copy {
     font-size: 12px;
     line-height: 1.5;

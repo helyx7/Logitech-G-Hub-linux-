@@ -7,7 +7,7 @@
   import { configStore } from "$lib/stores/config.svelte";
   import { deviceStore } from "$lib/stores/devices.svelte";
   import { ui } from "$lib/stores/ui.svelte";
-  import type { Device, DeviceSettings, FeatureInfo, FirmwareCheck, FirmwareProgress, OnboardSlot, WheelSettings } from "$lib/types";
+  import type { Device, DaemonStatus, DeviceSettings, FeatureInfo, HostSlot, FirmwareCheck, FirmwareProgress, OnboardSlot, WheelSettings } from "$lib/types";
 
   interface Props {
     device: Device;
@@ -72,6 +72,45 @@
       ds = await api.setDeviceSettings(device.id, next);
     } catch (e) {
       ui.toast(api.errorMessage(e), "error", 6000);
+    }
+  }
+
+  const TIMEOUT_OPTIONS = [1, 2, 5, 10, 15, 20, 30, 60];
+  const KEEP_ALIVE_OPTIONS = [0, 5, 10, 15, 20, 30, 60];
+  const caps = $derived(device.capabilities);
+  const mouseOptions = $derived(caps.smartShift || caps.hiresWheel || caps.thumbWheel || caps.haptic);
+
+  // -- Easy-Switch hosts and the background service --------------------------
+  const deviceId = $derived(device.id);
+  const multiHost = $derived(!!device.capabilities.multiHost);
+  let hosts = $state<HostSlot[]>([]);
+  $effect(() => {
+    const id = deviceId;
+    if (!multiHost || deviceStore.syncing) return;
+    api.getDeviceHosts(id).then((h) => (hosts = h)).catch(() => (hosts = []));
+  });
+
+  async function switchHost(host: HostSlot) {
+    try {
+      await api.switchDeviceHost(device.id, host.index);
+      hosts = hosts.map((h) => ({ ...h, active: h.index === host.index }));
+      ui.toast(`Switched to ${host.name || `host ${host.index + 1}`}.`, "success", 3000);
+    } catch (e) {
+      ui.toast(api.errorMessage(e), "error", 6000);
+    }
+  }
+
+  let daemon = $state<DaemonStatus | null>(null);
+  $effect(() => {
+    api.getDaemonStatus().then((s) => (daemon = s)).catch(() => {});
+  });
+
+  async function toggleDaemon(on: boolean) {
+    try {
+      daemon = await api.setDaemonService(on);
+    } catch (e) {
+      ui.toast(api.errorMessage(e), "error", 6000);
+      daemon = await api.getDaemonStatus().catch(() => daemon);
     }
   }
 
@@ -573,6 +612,155 @@
     </section>
   {/if}
 
+  {#if caps.backlight}
+    <section class="card panel">
+      <h2 class="section-title">Backlight &amp; timeout</h2>
+      <label class="check">
+        <input type="checkbox" checked={ds.backlightEnabled ?? true} onchange={(e) => saveDs({ backlightEnabled: e.currentTarget.checked })} />
+        <span>Backlight enabled</span>
+      </label>
+      <label class="field-row">
+        <span class="field-label">Mode</span>
+        <span class="select">
+          <select value={ds.backlightMode ?? "auto"} onchange={(e) => saveDs({ backlightMode: e.currentTarget.value as DeviceSettings["backlightMode"] })}>
+            <option value="auto">Automatic</option>
+            <option value="manual">Manual</option>
+            <option value="alwaysOn">Always on</option>
+            <option value="off">Off</option>
+          </select>
+          <Icon name="chevronDown" size={14} />
+        </span>
+      </label>
+      <label class="field-row">
+        <span class="field-label">Brightness: {ds.backlightLevel ?? 4}</span>
+        <input type="range" min="0" max="7" value={ds.backlightLevel ?? 4} onchange={(e) => saveDs({ backlightLevel: Number(e.currentTarget.value) })} />
+      </label>
+      <label class="field-row">
+        <span class="field-label">Backlight timeout</span>
+        <span class="select">
+          <select value={ds.backlightTimeoutMin ?? 15} onchange={(e) => saveDs({ backlightTimeoutMin: Number(e.currentTarget.value) })}>
+            {#each TIMEOUT_OPTIONS as m (m)}
+              <option value={m}>{m} min</option>
+            {/each}
+          </select>
+          <Icon name="chevronDown" size={14} />
+        </span>
+      </label>
+      <label class="field-row">
+        <span class="field-label">Keep awake (prevents 5-min sleep)</span>
+        <span class="select">
+          <select value={ds.keepAliveMin ?? 15} onchange={(e) => saveDs({ keepAliveMin: Number(e.currentTarget.value) })}>
+            {#each KEEP_ALIVE_OPTIONS as m (m)}
+              <option value={m}>{m === 0 ? "Off" : `${m} min`}</option>
+            {/each}
+          </select>
+          <Icon name="chevronDown" size={14} />
+        </span>
+      </label>
+    </section>
+  {/if}
+
+  {#if caps.fnInversion}
+    <section class="card panel">
+      <h2 class="section-title">Keyboard options</h2>
+      <label class="check">
+        <input type="checkbox" checked={ds.fnInversion ?? false} onchange={(e) => saveDs({ fnInversion: e.currentTarget.checked })} />
+        <span>Fn-Lock: F1–F12 work without holding Fn</span>
+      </label>
+    </section>
+  {/if}
+
+  {#if mouseOptions}
+    <section class="card panel">
+      <h2 class="section-title">Mouse options</h2>
+      {#if caps.smartShift}
+      <label class="field-row">
+        <span class="field-label">Wheel mode</span>
+        <span class="select">
+          <select value={ds.smartShiftWheelMode ?? "ratchet"} onchange={(e) => saveDs({ smartShiftWheelMode: e.currentTarget.value as DeviceSettings["smartShiftWheelMode"] })}>
+            <option value="ratchet">Ratchet</option>
+            <option value="freespin">Free spin</option>
+          </select>
+          <Icon name="chevronDown" size={14} />
+        </span>
+      </label>
+      <label class="check">
+        <input type="checkbox" checked={ds.smartShiftActive ?? true} onchange={(e) => saveDs({ smartShiftActive: e.currentTarget.checked })} />
+        <span>SmartShift: free-spin automatically on fast scrolls</span>
+      </label>
+      <label class="field-row">
+        <span class="field-label">SmartShift threshold: {ds.smartShiftThreshold ?? 10}</span>
+        <input type="range" min="1" max="50" value={ds.smartShiftThreshold ?? 10} onchange={(e) => saveDs({ smartShiftThreshold: Number(e.currentTarget.value) })} />
+      </label>
+      {/if}
+      {#if caps.hiresWheel}
+      <label class="check">
+        <input type="checkbox" checked={ds.hiresWheel ?? true} onchange={(e) => saveDs({ hiresWheel: e.currentTarget.checked })} />
+        <span>Hi-Res smooth scrolling</span>
+      </label>
+      <label class="check">
+        <input type="checkbox" checked={ds.invertScroll ?? false} onchange={(e) => saveDs({ invertScroll: e.currentTarget.checked })} />
+        <span>Invert vertical scrolling</span>
+      </label>
+      {/if}
+      {#if caps.thumbWheel}
+      <label class="check">
+        <input type="checkbox" checked={ds.thumbWheelInvert ?? false} onchange={(e) => saveDs({ thumbWheelInvert: e.currentTarget.checked })} />
+        <span>Invert thumb wheel</span>
+      </label>
+      {/if}
+      {#if caps.haptic}
+      <label class="check">
+        <input type="checkbox" checked={ds.hapticEnabled ?? true} onchange={(e) => saveDs({ hapticEnabled: e.currentTarget.checked })} />
+        <span>Haptic Sense feedback</span>
+      </label>
+      <label class="field-row">
+        <span class="field-label">Haptic intensity: {ds.hapticLevel ?? 60}%</span>
+        <input type="range" min="0" max="100" value={ds.hapticLevel ?? 60} onchange={(e) => saveDs({ hapticLevel: Number(e.currentTarget.value) })} />
+      </label>
+      {/if}
+    </section>
+  {/if}
+
+  {#if caps.multiHost}
+    <section class="card panel">
+      <h2 class="section-title">Easy-Switch hosts</h2>
+      {#each hosts as host (host.index)}
+        <div class="slot">
+          <span class="slot-name">
+            {host.index + 1}. {host.paired ? host.name || "Paired computer" : "Not paired"}
+            {#if host.active}<em>active</em>{/if}
+            {#if host.bus}<span class="none">{host.bus}</span>{/if}
+          </span>
+          <button class="mini" disabled={host.active || !host.paired} onclick={() => switchHost(host)}>Switch</button>
+        </div>
+      {:else}
+        <p class="none">No host information available.</p>
+      {/each}
+    </section>
+  {/if}
+
+  <section class="card panel">
+    <h2 class="section-title">Persistence &amp; background service</h2>
+    <p class="none">
+      {#if caps.onboardMemory}
+        This device keeps its settings in onboard memory, so they survive a reboot on their own.
+      {:else}
+        This device has no onboard memory. The background service re-applies your settings after
+        a reboot or when the device wakes, with OpenGHub closed.
+      {/if}
+    </p>
+    {#if daemon}
+      <label class="check">
+        <input type="checkbox" checked={daemon.serviceEnabled} onchange={(e) => toggleDaemon(e.currentTarget.checked)} />
+        <span>Run the background service at login</span>
+      </label>
+      <p class="none">Status: <strong>{daemon.running ? "running" : "stopped"}</strong></p>
+    {:else}
+      <p class="none">Service status unavailable.</p>
+    {/if}
+  </section>
+
   <section class="card panel wide">
     <div class="panel-head">
       <h2 class="section-title">HID++ features</h2>
@@ -677,6 +865,10 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
+  }
+
+  .field-row input[type="range"] {
+    accent-color: var(--accent);
   }
 
   .field-label {

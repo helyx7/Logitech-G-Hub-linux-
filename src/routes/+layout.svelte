@@ -32,7 +32,7 @@
     const splash = document.getElementById("splash");
     if (!splash) return;
     splash.classList.add("done");
-    setTimeout(() => splash.remove(), 400);
+    setTimeout(() => splash.remove(), 200);
   }
 
   api.installErrorForwarding();
@@ -42,6 +42,11 @@
 
     let unsubscribe: (() => void) | undefined;
     (async () => {
+      // Config first: cards save into the profile, so they must not render before it.
+      const configReady = configStore.load();
+      Promise.all([configReady, deviceStore.loadCached()])
+        .then(([, hit]) => hit && dismissSplash())
+        .catch(() => {});
       unsubscribe = await deviceStore.subscribe();
       // The backend switches profiles itself when a bound game starts or
       // stops; mirror that here so the picker and every editor follow along.
@@ -66,7 +71,7 @@
         unNav();
       };
       // `false`: the backend already scans at startup; reuse that scan.
-      await Promise.all([configStore.load(), deviceStore.load(false), artwork.load()]);
+      await Promise.all([configReady, deviceStore.load(false), artwork.load()]);
       dismissSplash();
       if (!api.isTauri) {
         ui.toast("Running outside Tauri — showing mock devices.", "info", 6000);
@@ -89,6 +94,10 @@
     {@render children?.()}
   </main>
 </div>
+
+{#if deviceStore.syncing && deviceStore.devices.length}
+  <div class="sync" role="status"><span></span>Syncing devices…</div>
+{/if}
 
 <PermissionsSetup />
 <Toasts />
@@ -113,5 +122,35 @@
   main > :global(*) {
     flex: 1;
     min-height: 0;
+  }
+
+  .sync {
+    position: fixed;
+    left: 14px;
+    bottom: 12px;
+    z-index: 20;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 12px;
+    border-radius: var(--radius-pill);
+    background: var(--surface-2);
+    font-size: 11px;
+    color: var(--text-dim);
+    pointer-events: none;
+  }
+
+  .sync span {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent);
+    animation: pulse 900ms ease-in-out infinite alternate;
+  }
+
+  @keyframes pulse {
+    to {
+      opacity: 0.25;
+    }
   }
 </style>

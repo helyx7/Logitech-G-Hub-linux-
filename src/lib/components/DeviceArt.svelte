@@ -67,15 +67,17 @@
     class: className = "",
   }: Props = $props();
 
-  let imageFailed = $state(false);
-  const photo = $derived.by(() => {
-    if (productIds.length === 0 || imageFailed) return null;
+  let failedSrc = $state<string | null>(null);
+  $effect(() => artwork.probe(productIds));
+  const candidate = $derived.by(() => {
+    if (productIds.length === 0) return null;
     if (variant === "thumb") return artwork.thumbFor(productIds);
     if (variant === "side") return artwork.sideFor(productIds) ?? artwork.forProductIds(productIds);
     if (variant === "shifter") return artwork.shifterFor(productIds);
     if (variant === "pedals") return artwork.pedalsFor(productIds);
     return artwork.forProductIds(productIds);
   });
+  const photo = $derived(candidate === failedSrc ? null : candidate);
 
   /**
    * Zone rectangles from an imported G HUB depot, in the image's own
@@ -189,7 +191,7 @@
       bind:clientWidth={boxW}
       bind:clientHeight={boxH}
     >
-      <img src={photo} alt="" class="photo" onerror={() => (imageFailed = true)} />
+      <img src={photo} alt="" class="photo" onerror={() => (failedSrc = photo)} />
       {#each litZones as zone (zone.index)}
         {#if zone.rect && layoutView}
           <!--
@@ -525,6 +527,7 @@
     height: 100%;
     object-fit: contain;
     padding: 4%;
+    filter: drop-shadow(0 14px 22px rgba(0, 0, 0, 0.55));
     box-sizing: border-box;
     z-index: 25;
   }
