@@ -15,7 +15,10 @@ class ArtworkStore {
   images = $state<Record<string, string>>({});
   /** product id → zone rectangles and button markers from a G HUB depot */
   layouts = $state<Record<string, ArtworkLayout>>({});
+  /** Renders shipped in `static/renders`, keyed like `images`; found by `probe`. */
+  bundled = $state<Record<string, string>>({});
   dir = $state("");
+  #probed = new Set<string>();
   loaded = $state(false);
 
   async load() {
@@ -46,6 +49,20 @@ class ArtworkStore {
       this.images = {};
     } finally {
       this.loaded = true;
+    }
+  }
+
+  /** Looks for bundled fallback renders. Call from an effect, not a derived. */
+  probe(productIds: number[]) {
+    for (const id of productIds) {
+      const hex = id.toString(16).padStart(4, "0");
+      if (this.#probed.has(hex)) continue;
+      this.#probed.add(hex);
+      for (const key of [hex, `${hex}-side`]) {
+        const img = new Image();
+        img.onload = () => (this.bundled[key] = img.src);
+        img.src = `/renders/${key}.png`;
+      }
     }
   }
 
@@ -103,6 +120,10 @@ class ArtworkStore {
       const hit = this.images[`${id.toString(16).padStart(4, "0")}-side`];
       if (hit) return hit;
     }
+    for (const id of productIds) {
+      const hit = this.bundled[`${id.toString(16).padStart(4, "0")}-side`];
+      if (hit) return hit;
+    }
     return null;
   }
 
@@ -119,6 +140,10 @@ class ArtworkStore {
   forProductIds(productIds: number[]): string | null {
     for (const id of productIds) {
       const hit = this.images[id.toString(16).padStart(4, "0")];
+      if (hit) return hit;
+    }
+    for (const id of productIds) {
+      const hit = this.bundled[id.toString(16).padStart(4, "0")];
       if (hit) return hit;
     }
     return null;

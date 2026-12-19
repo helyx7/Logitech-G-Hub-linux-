@@ -5,7 +5,7 @@
  * so the UI can be built and reviewed without hardware. Mirrors the shape of the
  * real commands exactly — nothing here is reachable from the packaged app.
  */
-import type { Config, Device, DeviceProfile, LightingRequest } from "./types";
+import type { Config, DaemonStatus, Device, DeviceProfile, LightingRequest, ReprogControl } from "./types";
 
 const devices: Device[] = [
   makeDevice("demo-g502", "G502 LIGHTSPEED", "mouse", 0x407f, {
@@ -15,6 +15,17 @@ const devices: Device[] = [
     rates: [125, 250, 500, 1000],
     zones: 2,
     onboard: true,
+  }),
+  makeDevice("demo-mxmaster4", "MX Master 4", "mouse", 0xb042, {
+    connection: "receiver",
+    battery: 85,
+    dpi: { current: 1000, min: 200, max: 8000, step: 50 },
+    caps: { reprogControls: true, smartShift: true, hiresWheel: true, thumbWheel: true, haptic: true, multiHost: true },
+  }),
+  makeDevice("demo-mxkeys", "MX Keys S", "keyboard", 0xb378, {
+    connection: "bluetooth",
+    battery: 60,
+    caps: { reprogControls: true, backlight: true, fnInversion: true, multiHost: true },
   }),
   makeDevice("demo-prox60", "PRO X 60", "keyboard", 0x4097, {
     connection: "wireless",
@@ -58,6 +69,7 @@ interface Options {
   perKey?: boolean;
   gKeys?: number;
   mKeys?: boolean;
+  caps?: Partial<Device["capabilities"]>;
 }
 
 function makeDevice(
@@ -91,6 +103,7 @@ function makeDevice(
       wheel: !!o.wheel,
       gKeys: o.gKeys ?? 0,
       mKeys: !!o.mKeys,
+      ...o.caps,
     },
     battery:
       o.battery === undefined
@@ -186,6 +199,33 @@ let config = loadConfig();
 const scriptLog: string[] = [];
 let mockAutostart = false;
 const stamp = () => new Date().toTimeString().slice(0, 8);
+
+const reprog = (list: [number, string][]): ReprogControl[] =>
+  list.map(([cid, label]) => ({
+    cid,
+    tid: 0,
+    controlId: `cid-${cid.toString(16).padStart(4, "0")}`,
+    label,
+    divertable: true,
+    remappable: true,
+    rawXy: false,
+    group: 0,
+  }));
+
+const REPROG: Record<string, ReprogControl[]> = {
+  "demo-mxmaster4": reprog([
+    [0x52, "Middle button"], [0x53, "Back"], [0x56, "Forward"], [0xc3, "Gesture button"],
+    [0xc4, "SmartShift"], [0x1a0, "Actions Ring"],
+  ]),
+  "demo-mxkeys": reprog([
+    [0xc7, "Screen brightness down"], [0xc8, "Screen brightness up"], [0x103, "Dictation"],
+    [0x108, "Emoji"], [0x10a, "Screenshot"], [0x11c, "Mute microphone"], [0x6f, "Lock screen"],
+  ]),
+};
+
+let mockDaemon: DaemonStatus = { running: false, serviceEnabled: false, socketPath: "/run/user/1000/openghub-daemon.sock" };
+let mockHost = 0;
+const settingsById: Record<string, object> = {};
 
 const mockDeviceSettings = {
   autoSleepMin: 0,
@@ -481,10 +521,33 @@ export async function mockInvoke<T>(command: string, args: Record<string, unknow
     }
 
     case "get_device_settings":
-      return { ...mockDeviceSettings } as T;
+      return { ...mockDeviceSettings, ...settingsById[args.deviceId as string] } as T;
     case "set_device_settings":
-      Object.assign(mockDeviceSettings, args.settings as object);
-      return { ...mockDeviceSettings } as T;
+      settingsById[args.deviceId as string] = JSON.parse(JSON.stringify(args.settings));
+      return { ...(settingsById[args.deviceId as string] as object) } as T;
+
+    case "get_cached_devices":
+      return structuredClone(devices) as T;
+    case "get_reprog_controls":
+      return structuredClone(REPROG[args.deviceId as string] ?? []) as T;
+    case "get_device_hosts":
+      return ["Desktop", "Laptop", ""].map((name, index) => ({
+        index,
+        active: index === mockHost,
+        paired: !!name,
+        name,
+        bus: name ? "Bolt" : "",
+      })) as T;
+    case "switch_device_host":
+      mockHost = args.hostIndex as number;
+      return undefined as T;
+    case "sync_device_onboard":
+      return undefined as T;
+    case "get_daemon_status":
+      return { ...mockDaemon } as T;
+    case "set_daemon_service":
+      mockDaemon = { ...mockDaemon, running: args.enabled as boolean, serviceEnabled: args.enabled as boolean };
+      return { ...mockDaemon } as T;
 
     case "set_onboard_mode": {
       const d = device(args.deviceId as string);
@@ -500,7 +563,7 @@ export async function mockInvoke<T>(command: string, args: Record<string, unknow
       return { activeZones: 1, error: null, screenAuthorised: true } as T;
 
     case "apply_assignments":
-      return { software: true, onboard: (args.deviceId as string) === "demo-g502" } as T;
+      return { software: true, onboard: device(args.deviceId as string).capabilities.onboardMemory } as T;
 
     case "get_wheel_state": {
       const t = Date.now() / 1000;

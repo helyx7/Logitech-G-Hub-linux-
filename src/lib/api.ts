@@ -37,6 +37,9 @@ import type {
   UdevRuleStatus,
   FirmwareCheck,
   FirmwareInfo,
+  ReprogControl,
+  HostSlot,
+  DaemonStatus,
 } from "./types";
 
 export const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -96,6 +99,17 @@ export const events = {
 
 export const getConnectedDevices = (refresh = true) =>
   call<DeviceListPayload>("get_connected_devices", { refresh });
+/** Last known devices, from the backend's cache: answers before the HID scan. */
+export const getCachedDevices = () => call<Device[]>("get_cached_devices");
+export const getReprogControls = (deviceId: string) =>
+  call<ReprogControl[]>("get_reprog_controls", { deviceId });
+export const getDeviceHosts = (deviceId: string) => call<HostSlot[]>("get_device_hosts", { deviceId });
+export const switchDeviceHost = (deviceId: string, hostIndex: number) =>
+  call<void>("switch_device_host", { deviceId, hostIndex });
+export const syncDeviceOnboard = (deviceId: string) => call<void>("sync_device_onboard", { deviceId });
+export const getDaemonStatus = () => call<DaemonStatus>("get_daemon_status");
+export const setDaemonService = (enabled: boolean) =>
+  call<DaemonStatus>("set_daemon_service", { enabled });
 export const getUdevRuleStatus = () => call<UdevRuleStatus>("get_udev_rule_status");
 /** Installs the udev rule through polkit; the desktop asks for the password. */
 export const installUdevRule = () => call<UdevRuleStatus>("install_udev_rule");

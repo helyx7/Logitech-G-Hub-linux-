@@ -11,6 +11,9 @@
   import ProfilePicker from "$lib/components/ProfilePicker.svelte";
   import { defaultTab, tabsFor } from "$lib/device-ui";
   import { deviceStore } from "$lib/stores/devices.svelte";
+  import { ui } from "$lib/stores/ui.svelte";
+  import * as api from "$lib/api";
+  import type { DaemonStatus } from "$lib/types";
 
   let { children } = $props();
 
@@ -19,6 +22,33 @@
   const currentTab = $derived(page.params.tab ?? (device ? defaultTab(device) : "settings"));
   const tabs = $derived(device ? tabsFor(device) : []);
   const railTabs = $derived(tabs.filter((t) => t.id !== "settings"));
+
+  const onboard = $derived(!!device?.capabilities.onboardMemory);
+  /** Devices without onboard memory whose settings only survive through the daemon. */
+  const needsDaemon = $derived.by(() => {
+    const c = device?.capabilities;
+    return !!c && !c.onboardMemory && !!(c.reprogControls || c.backlight || c.smartShift || c.hiresWheel || c.haptic || c.fnInversion);
+  });
+  let daemon = $state<DaemonStatus | null>(null);
+  let busy = $state(false);
+
+  // Re-read on every tab change: the settings tab can toggle the service.
+  $effect(() => {
+    void currentTab;
+    if (needsDaemon) api.getDaemonStatus().then((s) => (daemon = s)).catch(() => (daemon = null));
+  });
+
+  async function run(action: () => Promise<unknown>, done: string) {
+    busy = true;
+    try {
+      await action();
+      ui.toast(done, "success", 2500);
+    } catch (e) {
+      ui.toast(api.errorMessage(e), "error", 6000);
+    } finally {
+      busy = false;
+    }
+  }
 </script>
 
 {#if !device}
@@ -43,11 +73,31 @@
         </span>
       {/if}
 
+      {#if onboard}
+        <span class="pill ok" title="Settings are stored in the device's onboard memory">Saved on device</span>
+        <button
+          class="pill action"
+          disabled={busy}
+          onclick={() => run(() => api.syncDeviceOnboard(device.id), "Saved to device.")}
+        >
+          Save to device
+        </button>
+      {:else if needsDaemon && daemon}
+        {#if daemon.serviceEnabled}
+          <span class="pill ok" title="Settings are re-applied with the app closed">Background daemon active</span>
+        {:else}
+          <button
+            class="pill action"
+            disabled={busy}
+            onclick={() => run(async () => (daemon = await api.setDaemonService(true)), "Background service enabled.")}
+          >
+            Enable background service
+          </button>
+        {/if}
+      {/if}
+
       <div class="right">
         <ProfilePicker />
-        <button class="icon-btn" aria-label="Account">
-          <Icon name="user" size={20} strokeWidth={1.7} />
-        </button>
       </div>
     </header>
 
@@ -138,24 +188,38 @@
     color: var(--accent);
   }
 
+  .pill {
+    flex: none;
+    padding: 5px 12px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-pill);
+    font-size: 11px;
+    font-weight: 700;
+    white-space: nowrap;
+  }
+
+  .pill.ok {
+    color: var(--success);
+  }
+
+  .pill.action {
+    transition: background 130ms var(--ease), border-color 130ms var(--ease);
+  }
+
+  .pill.action:hover:not(:disabled) {
+    background: var(--surface);
+    border-color: var(--accent);
+  }
+
+  .pill:disabled {
+    opacity: 0.5;
+  }
+
   .right {
     margin-left: auto;
     display: flex;
     align-items: center;
     gap: 22px;
-  }
-
-  .icon-btn {
-    display: grid;
-    place-items: center;
-    width: 36px;
-    height: 36px;
-    border-radius: 50%;
-    color: var(--text);
-  }
-
-  .icon-btn:hover {
-    background: var(--surface);
   }
 
   .body {

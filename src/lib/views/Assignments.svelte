@@ -18,10 +18,11 @@
   import Icon, { type IconName } from "$lib/components/Icon.svelte";
   import { artworkIds } from "$lib/device-ui";
   import { artwork } from "$lib/stores/artwork.svelte";
-  import { controlSpots, renderLayoutFor, type ControlSpot } from "$lib/zones";
+  import { controlSpots, renderLayoutFor, type ControlSpot, type RenderLayout } from "$lib/zones";
   import { configStore } from "$lib/stores/config.svelte";
   import { ui } from "$lib/stores/ui.svelte";
-  import type { ApplicationCommands, Assignment, Device } from "$lib/types";
+  import { deviceStore } from "$lib/stores/devices.svelte";
+  import type { ApplicationCommands, Assignment, Device, ReprogControl } from "$lib/types";
 
   interface Props {
     device: Device;
@@ -142,7 +143,35 @@
     }));
   }
 
-  const controls = $derived(
+  // The device's own 0x1B04 control list; empty means use the tables above.
+  let reprog = $state.raw<{ id: string; list: ReprogControl[] }>({ id: "", list: [] });
+  const deviceId = $derived(device.id);
+  const hasReprog = $derived(!!device.capabilities.reprogControls);
+  $effect(() => {
+    const id = deviceId;
+    // Ask again once the live scan ends: a cached device may not answer yet.
+    if (!hasReprog || deviceStore.syncing) return;
+    api.getReprogControls(id).then((list) => (reprog = { id, list })).catch(() => {});
+  });
+  const reprogControls = $derived<Control[]>(
+    reprog.id === device.id
+      ? reprog.list
+          .filter((c) => c.remappable || c.divertable)
+          .map((c) => ({ id: c.controlId, label: c.label, fallback: c.label }))
+      : [],
+  );
+
+  /** Where a well-known CID sits when the layout is keyed by button number. */
+  const CID_SLOT: Record<string, string> = {
+    "cid-0050": "button-1",
+    "cid-0051": "button-2",
+    "cid-0052": "button-3",
+    "cid-0053": "button-4",
+    "cid-0056": "button-5",
+    "cid-00c4": "button-6",
+  };
+
+  const tableControls = $derived(
     artworkIds(device).map((id) => MODEL_CONTROLS[id]).find(Boolean) ??
       (device.kind === "keyboard"
         ? device.capabilities.gKeys
@@ -152,6 +181,7 @@
           ? wheelControls
           : mouseControls),
   );
+  const controls = $derived(reprogControls.length ? reprogControls : tableControls);
 
   interface Command {
     category: Assignment["category"];
@@ -223,6 +253,10 @@
         { category: "action", label: "DPI shift", value: "dpi-shift" },
         { category: "action", label: "G-Shift", value: "gshift" },
         { category: "action", label: "Next profile", value: "profile-next" },
+        { category: "action", label: "Scroll Left", value: "mouse-scroll-left" },
+        { category: "action", label: "Scroll Right", value: "mouse-scroll-right" },
+        { category: "action", label: "Scroll Up", value: "mouse-scroll-up" },
+        { category: "action", label: "Scroll Down", value: "mouse-scroll-down" },
         { category: "action", label: "Back", value: "mouse-back" },
         { category: "action", label: "Forward", value: "mouse-forward" },
         // Removes the binding, so the control does what it does on its own.
@@ -263,8 +297,9 @@
   // Once per device: assigning writes the profile back, so tracking the config
   // store here would re-enter this effect on every binding change.
   $effect(() => {
-    if (spots[selected] === undefined) {
-      const first = Object.keys(spots)[0];
+    const ids = [...placed, ...unplaced].map((c) => c.id);
+    if (!ids.includes(selected)) {
+      const first = ids[0];
       if (first) selected = first;
     }
   });
@@ -394,7 +429,11 @@
   async function pushToDevice(what: string) {
     try {
       const r = await api.applyAssignments(device.id);
-      const how = r.software && r.onboard ? "live + onboard" : r.software ? "live" : r.onboard ? "onboard" : "saved";
+      let how = r.software && r.onboard ? "live + onboard" : r.software ? "live" : r.onboard ? "onboard" : "saved";
+      if (how === "live" && !device.capabilities.onboardMemory) {
+        const daemon = await api.getDaemonStatus().catch(() => null);
+        if (daemon?.serviceEnabled) how = "live + daemon";
+      }
       ui.toast(`${what} (${how})`, "success", 2200);
     } catch (e) {
       ui.toast(`${what} — not applied: ${api.errorMessage(e)}`, "error", 6000);
@@ -521,15 +560,6 @@
   let macros = $state<MacroDef[]>([]);
   let writing = $state(false);
 
-  /**
-   * Physical button index for a control id, which is what the device's profile
-   * stores. `button-1` is index 0; wheel tilts are not addressable this way.
-   */
-  function buttonIndexFor(controlId: string): number | null {
-    const m = /^button-(\d+)$/.exec(controlId);
-    return m ? Number(m[1]) - 1 : null;
-  }
-
   const macroBudget = 253;
   const macroBytes = $derived(
     assignments
@@ -554,8 +584,7 @@
 
   /** Binds a macro to the selected control and writes it to the device. */
   async function assignMacro(def: MacroDef) {
-    const index = buttonIndexFor(selected);
-    if (index === null) {
+    if (!/^(button-\d+|cid-[0-9a-f]{4})$/.test(selected)) {
       ui.toast("That control cannot hold a macro — pick a numbered button.", "error");
       return;
     }
@@ -592,9 +621,21 @@
    */
   const layout = $derived(artwork.layoutFor(artworkIds(device)));
   type View = "front" | "side" | "shifter" | "pedals";
+  // The optional `view` argument lands with the artwork branch; until then it
+  // is ignored and the side view resolves to the front layout (filtered below).
+  const measuredFor = renderLayoutFor as (ids: number[], view?: string) => RenderLayout | null;
+  /** The measured side layout, only if it really differs from the front one. */
+  const sideLayout = $derived.by(() => {
+    const ids = artworkIds(device);
+    const side = measuredFor(ids, "side");
+    return side && side !== measuredFor(ids) ? side : null;
+  });
   /** `front` / `side` for mice, plus a wheel's `shifter` and `pedals`. */
   let view = $state<View>("front");
-  const views = $derived<View[]>((layout?.views.map((v) => v.view) as View[] | undefined) ?? ["front"]);
+  const views = $derived<View[]>(
+    (layout?.views.map((v) => v.view) as View[] | undefined) ??
+      (device.kind !== "wheel" && (sideLayout || artwork.sideFor(artworkIds(device))) ? ["front", "side"] : ["front"]),
+  );
   const layoutView = $derived(layout?.views.find((v) => v.view === view) ?? null);
   const viewLabels: Record<View, string> = { front: "Wheel", side: "Side", shifter: "Shifter", pedals: "Pedals" };
 
@@ -615,15 +656,17 @@
    * measured its buttons: use those, with the render's real proportions.
    */
   const renderLayout = $derived.by(() => {
-    if (layoutView || view !== "front") return null;
+    if (layoutView) return null;
     const ids = artworkIds(device);
-    const measured = renderLayoutFor(ids);
+    if (view === "side") return sideLayout && artwork.sideFor(sideLayout.productIds) ? sideLayout : null;
+    const measured = measuredFor(ids);
     return measured && artwork.forProductIds(measured.productIds) ? measured : null;
   });
 
-  const spots = $derived.by<Record<string, ControlSpot>>(() => {
+  const baseSpots = $derived.by<Record<string, ControlSpot>>(() => {
     if (renderLayout) return renderLayout.spots;
-    if (!layoutView) return controlSpots(device.kind, device.capabilities.gKeys ?? 0);
+    // Generic guesses are for the front; on a side photo they would be wrong.
+    if (!layoutView) return view === "side" ? {} : controlSpots(device.kind, device.capabilities.gKeys ?? 0);
     const exact: Record<string, ControlSpot> = {};
     if (device.kind === "wheel") {
       if (view === "pedals") return PEDAL_SPOTS;
@@ -659,6 +702,23 @@
     }
     return exact;
   });
+
+  /** With a device-reported control list, only its controls are drawn. */
+  const spots = $derived.by<Record<string, ControlSpot>>(() => {
+    if (!reprogControls.length) return baseSpots;
+    const out: Record<string, ControlSpot> = {};
+    for (const c of reprogControls) {
+      const spot = baseSpots[c.id] ?? (device.kind === "mouse" ? baseSpots[CID_SLOT[c.id]] : undefined);
+      if (spot) out[c.id] = spot;
+    }
+    return out;
+  });
+  /** Reported controls with no known position: listed under the render. */
+  const unplaced = $derived(reprogControls.filter((c) => !spots[c.id]));
+
+  /** Hovering a dot or callout lights its line, label and bound command. */
+  let hovered = $state<string | null>(null);
+  const linked = $derived(assignmentFor(hovered ?? selected));
 
   /** Controls to draw: only those with a position in the current view. */
   const placed = $derived.by(() =>
@@ -821,11 +881,28 @@
 
   {#snippet stageFooter()}
     <div class="stage-controls">
+      {#if unplaced.length}
+        <div class="unplaced">
+          {#each unplaced as control (control.id)}
+            {@const bound = assignmentFor(control.id)}
+            <button
+              class="chip"
+              class:active={selected === control.id}
+              class:dragover={dragOver === control.id}
+              data-control={control.id}
+              onclick={() => (selected = control.id)}
+              oncontextmenu={(e) => resetControl(e, control.id)}
+            >
+              {control.label}{#if bound}<strong> → {bound.label}</strong>{/if}
+            </button>
+          {/each}
+        </div>
+      {/if}
       {#if views.length > 1}
         <div class="views">
           {#each views as v, i (v)}
             <button class="view-pill" class:active={view === v} onclick={() => (view = v)}>
-              {device.kind === "wheel" ? viewLabels[v] : `View ${i + 1}`}
+              {device.kind === "wheel" ? viewLabels[v] : layout ? `View ${i + 1}` : v === "side" ? "Side" : "Front"}
             </button>
           {/each}
         </div>
@@ -876,7 +953,7 @@
               y1={spot.label.y * 100}
               x2={spot.dot.x * 100}
               y2={spot.dot.y * 100}
-              class:active={selected === control.id}
+              class:active={selected === control.id || hovered === control.id}
             />
           {/each}
         </svg>
@@ -888,6 +965,9 @@
             class="dot"
             class:active={selected === control.id}
             class:dragover={dragOver === control.id}
+            class:hovered={hovered === control.id}
+            onpointerenter={() => (hovered = control.id)}
+            onpointerleave={() => (hovered = null)}
             style="left: {spot.dot.x * 100}%; top: {spot.dot.y * 100}%"
             aria-label={control.label}
             title="Right-click to restore the default"
@@ -901,6 +981,9 @@
             class="callout {spot.side}"
             class:active={selected === control.id}
             class:dragover={dragOver === control.id}
+            class:hovered={hovered === control.id}
+            onpointerenter={() => (hovered = control.id)}
+            onpointerleave={() => (hovered = null)}
             style="left: {spot.label.x * 100}%; top: {spot.label.y * 100}%"
             onclick={() => (selected = control.id)}
             oncontextmenu={(e) => resetControl(e, control.id)}
@@ -928,6 +1011,7 @@
       <button
         class="command"
         class:clear-command={item.value === ""}
+        class:linked={linked?.value === item.value && linked?.category === item.category}
         onpointerdown={(e) => beginDrag(e, { command: item }, item.label)}
         onclick={() => !suppressClick && assign(selected, item)}
       >
@@ -1321,6 +1405,10 @@
     vector-effect: non-scaling-stroke;
   }
 
+  .lines line {
+    transition: stroke 120ms var(--ease);
+  }
+
   .lines line.active {
     stroke: var(--cyan);
   }
@@ -1337,6 +1425,7 @@
     z-index: 27;
   }
 
+  .dot.hovered,
   .dot:hover {
     transform: translate(-50%, -50%) scale(1.25);
   }
@@ -1381,8 +1470,9 @@
     text-align: center;
   }
 
-  .callout:hover {
+  .callout.hovered {
     border-color: var(--line-strong);
+    background: rgba(255, 255, 255, 0.06);
   }
 
   .callout.active {
@@ -1418,6 +1508,35 @@
     font-weight: 600;
   }
 
+
+  .command.linked {
+    background: var(--accent-soft);
+  }
+
+  .unplaced {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 6px;
+  }
+
+  .chip {
+    padding: 5px 11px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-pill);
+    font-size: 11.5px;
+    color: var(--text-dim);
+  }
+
+  .chip strong {
+    color: #f5b400;
+  }
+
+  .chip.active,
+  .chip.dragover {
+    border-color: var(--cyan);
+    color: var(--text);
+  }
 
   .drag-ghost {
     position: fixed;

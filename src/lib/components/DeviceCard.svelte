@@ -139,12 +139,15 @@
     transition:
       background 140ms var(--ease),
       border-color 140ms var(--ease),
-      transform 140ms var(--ease);
+      box-shadow 180ms var(--ease),
+      transform 180ms var(--ease);
   }
 
   .card:hover {
     background: var(--surface-hover);
     border-color: var(--line-strong);
+    transform: translateY(-3px);
+    box-shadow: var(--elevation);
   }
 
   .card:active {
@@ -190,6 +193,7 @@
     min-height: 0;
     padding: 12px 24px 4px;
     overflow: hidden;
+    background: var(--spotlight);
   }
 
   .err {

@@ -74,6 +74,7 @@
     justify-content: center;
     gap: 22px;
     padding: 12px 32px 8px;
+    background: var(--spotlight);
     min-width: 0;
     /* Without this the render's intrinsic size wins and the art overflows. */
     min-height: 0;

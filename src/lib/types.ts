@@ -63,6 +63,22 @@ export interface Capabilities {
   gKeys?: number;
   /** M1-M3 (0x8020): G-key bindings are kept per M-key. */
   mKeys?: boolean;
+  /** 0x1B04 */
+  reprogControls?: boolean;
+  /** 0x1982 */
+  backlight?: boolean;
+  /** 0x40A3 */
+  fnInversion?: boolean;
+  /** 0x2111 */
+  smartShift?: boolean;
+  /** 0x2121 */
+  hiresWheel?: boolean;
+  /** 0x2150 */
+  thumbWheel?: boolean;
+  /** 0x19B0 */
+  haptic?: boolean;
+  /** 0x1814 & 0x1815 */
+  multiHost?: boolean;
 }
 
 export interface FirmwareInfo {
@@ -79,6 +95,49 @@ export interface DeviceSettings {
   lowBatteryThreshold: number;
   lowBatteryBrightness: number;
   leftHanded: boolean;
+  backlightEnabled?: boolean | null;
+  backlightLevel?: number | null;
+  backlightMode?: "auto" | "manual" | "alwaysOn" | "off" | null;
+  backlightTimeoutMin?: number | null;
+  /** 0 = off. */
+  keepAliveMin?: number | null;
+  fnInversion?: boolean | null;
+  smartShiftActive?: boolean | null;
+  smartShiftWheelMode?: "ratchet" | "freespin" | null;
+  /** 1–50 */
+  smartShiftThreshold?: number | null;
+  hiresWheel?: boolean | null;
+  invertScroll?: boolean | null;
+  thumbWheelInvert?: boolean | null;
+  hapticEnabled?: boolean | null;
+  /** 0–100 */
+  hapticLevel?: number | null;
+}
+
+export interface ReprogControl {
+  cid: number;
+  tid: number;
+  /** `cid-XXXX`, 4-digit lowercase hex. */
+  controlId: string;
+  label: string;
+  divertable: boolean;
+  remappable: boolean;
+  rawXy: boolean;
+  group: number;
+}
+
+export interface HostSlot {
+  index: number;
+  active: boolean;
+  paired: boolean;
+  name: string;
+  bus: string;
+}
+
+export interface DaemonStatus {
+  running: boolean;
+  serviceEnabled: boolean;
+  socketPath: string;
 }
 
 /** Static facts about a wheel. */
