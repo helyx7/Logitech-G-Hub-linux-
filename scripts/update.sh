@@ -88,6 +88,13 @@ fi
 
 say "Building and installing (this takes a few minutes; asks for your password)"
 cd packaging/arch-source
+# If the repository moved since the last build, makepkg refuses the cached bare clone.
+if [[ -d openghub ]]; then
+    cached_origin="$(git -C openghub config --get remote.origin.url 2>/dev/null || true)"
+    if [[ "$cached_origin" != "file://${repo}" ]]; then
+        rm -rf openghub src
+    fi
+fi
 # makepkg writes the computed version back into the PKGBUILD; undo that so
 # the repository stays clean for the next update.
 trap 'git -C "$repo" checkout --quiet -- packaging/arch-source/PKGBUILD' EXIT
