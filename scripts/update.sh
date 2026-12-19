@@ -95,4 +95,10 @@ trap 'git -C "$repo" checkout --quiet -- packaging/arch-source/PKGBUILD' EXIT
 # so updates rebuild only what changed. --nocheck skips the second (test)
 # compile; run `cargo test` in src-tauri to test.
 makepkg -si --needed --nocheck
+# The running daemon still has the old binary open; restart it so it too
+# runs the new build.
+if systemctl --user is-active --quiet openghub-daemon.service; then
+    systemctl --user restart openghub-daemon.service
+    say "openghub-daemon.service restarted with the new build."
+fi
 say "Done. Restart OpenGHub to use the new version."

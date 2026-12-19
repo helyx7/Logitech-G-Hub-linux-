@@ -2,6 +2,11 @@ post_install() {
     udevadm control --reload-rules 2>/dev/null || true
     udevadm trigger --action=add --subsystem-match=hidraw 2>/dev/null || true
     udevadm trigger --action=add --subsystem-match=misc --attr-match=name=uinput 2>/dev/null || true
+    cat <<'EOF'
+==> Optional background daemon (keeps devices connected headless):
+==>   systemctl --user enable --now openghub-daemon.service
+==>   (or: logitech daemon enable)
+EOF
 }
 post_upgrade() {
     post_install

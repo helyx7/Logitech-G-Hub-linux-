@@ -1,0 +1,12 @@
+[Unit]
+Description=OpenGHub background peripheral daemon
+After=graphical-session.target bluetooth.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/openghub --daemon
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target

@@ -23,19 +23,23 @@ set -euo pipefail
 
 # Must match artwork::dir() in src-tauri/src/artwork.rs — lowercase.
 DEST="${OPENGHUB_ARTWORK_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/openghub/devices}"
-# Shared with the app (src-tauri/src/artwork.rs): product id, site, path.
+# Shared with the app (src-tauri/src/artwork.rs): product id, site, path, and
+# an optional 4th column: the view variant, "front" (default) or "side". A
+# front row saves <product-id>.png, a side row saves <product-id>-side.png.
 SOURCES="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/src-tauri/data/artwork-sources.tsv"
 # Cloudinary transform: cap the width, force PNG. No d_... default image, so a
 # wrong path is a 404 instead of a blank placeholder.
 TRANSFORM="w_1200,c_limit,q_auto,f_png"
 
-# product id -> full URL
+# key (product id, or id + "-side") -> full URL
 declare -A ART=()
-while IFS=$'\t' read -r id site path; do
+while IFS=$'\t' read -r id site path variant; do
   [[ -z "$id" || "$id" == \#* ]] && continue
+  key="${id,,}"
+  [[ "${variant:-front}" == "side" ]] && key+="-side"
   case "$site" in
-    g) ART[${id,,}]="https://resource.logitechg.com/$TRANSFORM/content/dam/gaming/en/products/$path" ;;
-    l) ART[${id,,}]="https://resource.logitech.com/$TRANSFORM/content/dam/logitech/en/products/$path" ;;
+    g) ART[$key]="https://resource.logitechg.com/$TRANSFORM/content/dam/gaming/en/products/$path" ;;
+    l) ART[$key]="https://resource.logitech.com/$TRANSFORM/content/dam/logitech/en/products/$path" ;;
   esac
 done < "$SOURCES"
 
@@ -90,10 +94,15 @@ echo "Saving to $DEST"
 missing=()
 for id in "${ids[@]}"; do
   id="${id,,}"
-  if [[ -n "${ART[$id]:-}" ]]; then
-    download "$id" "${ART[$id]}" || missing+=("$id")
-  else
-    printf '  %-6s not in the table\n' "$id"
+  found=0
+  for key in "$id" "$id-side"; do
+    if [[ -n "${ART[$key]:-}" ]]; then
+      download "$key" "${ART[$key]}" || missing+=("$key")
+      found=1
+    fi
+  done
+  if (( ! found )); then
+    printf '  %-9s not in the table\n' "$id"
     missing+=("$id")
   fi
 done

@@ -4,6 +4,7 @@
 #   logitech --wait    run in the foreground and show its log output
 #   logitech update    update from GitHub, rebuild and reinstall
 #   logitech images    download pictures for the connected devices
+#   logitech daemon    status|start|stop|restart|enable|disable the background daemon
 #
 # Install: ln -sf "$PWD/scripts/logitech" ~/.local/bin/logitech
 set -euo pipefail
@@ -20,8 +21,15 @@ case "${1:-}" in
         shift
         exec "$REPO/scripts/fetch-artwork.sh" "$@"
         ;;
+    daemon)
+        action="${2:-status}"
+        if [[ "$action" == "enable" || "$action" == "disable" ]]; then
+            exec systemctl --user "$action" --now openghub-daemon.service
+        fi
+        exec systemctl --user "$action" openghub-daemon.service
+        ;;
     -h|--help)
-        sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'
         exit 0
         ;;
 esac
