@@ -28,11 +28,29 @@ export interface ZoneSpot {
  * lighting at all. There is no way to derive this, so it is data, and the user
  * can override it by dragging (see `zonePositions` in the device profile).
  */
+/** G502 X PLUS LIGHTSYNC RGB Y-strip along the lower-mid body (1200 x 1037 top render). */
+const G502X_PLUS_ZONES: Record<string, ZoneSpot> = {
+  Primary: { x: 0.52, y: 0.72, r: 0.22 },
+  Logo: { x: 0.435, y: 0.59, r: 0.14 },
+  Left: { x: 0.41, y: 0.69, r: 0.14 },
+  Right: { x: 0.63, y: 0.71, r: 0.14 },
+  Combined: { x: 0.52, y: 0.72, r: 0.24 },
+  "Primary 1": { x: 0.375, y: 0.615, r: 0.09 },
+  "Primary 2": { x: 0.425, y: 0.705, r: 0.09 },
+  "Primary 3": { x: 0.515, y: 0.728, r: 0.09 },
+  "Primary 4": { x: 0.615, y: 0.725, r: 0.09 },
+  "Primary 5": { x: 0.652, y: 0.615, r: 0.09 },
+  "Primary 6": { x: 0.638, y: 0.79, r: 0.09 },
+};
+
 const BY_PRODUCT: Record<string, Record<string, ZoneSpot>> = {
-  // G502 LIGHTSPEED / HERO / X — DPI LEDs on the left flank, G logo on the palm.
+  // G502 LIGHTSPEED / HERO — DPI LEDs on the left flank, G logo on the palm.
   "407f": { Primary: { x: 0.3, y: 0.38, r: 0.1 }, Logo: { x: 0.52, y: 0.66, r: 0.2 } },
   c08d: { Primary: { x: 0.3, y: 0.38, r: 0.1 }, Logo: { x: 0.52, y: 0.66, r: 0.2 } },
   c08b: { Primary: { x: 0.3, y: 0.38, r: 0.1 }, Logo: { x: 0.52, y: 0.66, r: 0.2 } },
+  // G502 X PLUS (Lightspeed wireless 0x4099 / USB 0xc095) — curved LIGHTSYNC RGB strip.
+  "4099": G502X_PLUS_ZONES,
+  c095: G502X_PLUS_ZONES,
 };
 
 /**
@@ -138,6 +156,8 @@ export const MOUSE_CONTROLS: Record<string, ControlSpot> = {
 export interface RenderLayout {
   /** Product ids whose render (from `src-tauri/data/artwork-sources.tsv`) this matches. */
   productIds: number[];
+  /** Render view variant (`"front"` when omitted, or `"side"`). */
+  view?: string;
   aspect: number;
   spots: Record<string, ControlSpot>;
 }
@@ -150,33 +170,130 @@ const R = 0.75;
  * G502 X PLUS, top view (`g502-x-plus-top-angle-black-gallery-1.png`,
  * 1200 x 1037). `button-N` follows the onboard table in Assignments.svelte:
  * 4 = G4 back, 5 = G6 DPI shift, 6 = G5 forward, 7/8 = wheel tilt,
- * 9 = G9, 10 = G8, 11 = G7. The thumb buttons are on the side, so their dots
- * sit on the left edge: G5 in front of G4 along the strip above the thumb
- * rest, G6 at the rest's front corner.
+ * 9 = G9, 10 = G8, 11 = G7.
  */
 const G502X_PLUS_TOP: RenderLayout = {
   productIds: [0x4099, 0xc095],
+  view: "front",
   aspect: 1200 / 1037,
   spots: {
-    "button-1": { dot: { x: 0.433, y: 0.212 }, label: { x: L, y: 0.06 }, side: "left" },
-    "button-10": { dot: { x: 0.375, y: 0.258 }, label: { x: L, y: 0.16 }, side: "left" },
-    "button-7": { dot: { x: 0.473, y: 0.294 }, label: { x: L, y: 0.26 }, side: "left" },
-    "button-6": { dot: { x: 0.335, y: 0.328 }, label: { x: L, y: 0.36 }, side: "left" },
-    "button-11": { dot: { x: 0.367, y: 0.333 }, label: { x: L, y: 0.46 }, side: "left" },
-    "button-4": { dot: { x: 0.335, y: 0.4 }, label: { x: L, y: 0.56 }, side: "left" },
-    "button-5": { dot: { x: 0.321, y: 0.442 }, label: { x: L, y: 0.66 }, side: "left" },
-    "button-3": { dot: { x: 0.523, y: 0.289 }, label: { x: 0.5, y: 0.02 }, side: "top" },
-    "button-2": { dot: { x: 0.613, y: 0.222 }, label: { x: R, y: 0.14 }, side: "right" },
-    "button-8": { dot: { x: 0.575, y: 0.289 }, label: { x: R, y: 0.3 }, side: "right" },
-    "button-9": { dot: { x: 0.527, y: 0.473 }, label: { x: R, y: 0.48 }, side: "right" },
+    "button-1": { dot: { x: 0.435, y: 0.205 }, label: { x: L, y: 0.08 }, side: "left" },
+    "button-10": { dot: { x: 0.376, y: 0.258 }, label: { x: L, y: 0.19 }, side: "left" },
+    "button-7": { dot: { x: 0.474, y: 0.29 }, label: { x: L, y: 0.29 }, side: "left" },
+    "button-11": { dot: { x: 0.367, y: 0.322 }, label: { x: L, y: 0.39 }, side: "left" },
+    "button-6": { dot: { x: 0.342, y: 0.468 }, label: { x: L, y: 0.49 }, side: "left" },
+    "button-5": { dot: { x: 0.312, y: 0.51 }, label: { x: L, y: 0.59 }, side: "left" },
+    "button-4": { dot: { x: 0.354, y: 0.562 }, label: { x: L, y: 0.69 }, side: "left" },
+    "button-3": { dot: { x: 0.525, y: 0.288 }, label: { x: 0.525, y: 0.02 }, side: "top" },
+    "button-2": { dot: { x: 0.615, y: 0.215 }, label: { x: R, y: 0.16 }, side: "right" },
+    "button-8": { dot: { x: 0.576, y: 0.288 }, label: { x: R, y: 0.3 }, side: "right" },
+    "button-9": { dot: { x: 0.528, y: 0.472 }, label: { x: R, y: 0.47 }, side: "right" },
   },
 };
 
-const RENDER_LAYOUTS: RenderLayout[] = [G502X_PLUS_TOP];
+/**
+ * G502 X PLUS, left-side profile (`g502-x-plus-profile-angle-black-gallery-4.png`,
+ * 1200 x 1037). Exposes G4, G5, G6 DPI Shift, G7, G8, G9, and the scroll wheel.
+ */
+const G502X_PLUS_SIDE: RenderLayout = {
+  productIds: [0x4099, 0xc095],
+  view: "side",
+  aspect: 1200 / 1037,
+  spots: {
+    "button-3": { dot: { x: 0.285, y: 0.358 }, label: { x: 0.04, y: 0.22 }, side: "left" },
+    "button-10": { dot: { x: 0.215, y: 0.465 }, label: { x: 0.04, y: 0.44 }, side: "left" },
+    "button-5": { dot: { x: 0.395, y: 0.59 }, label: { x: 0.04, y: 0.64 }, side: "left" },
+    "button-11": { dot: { x: 0.405, y: 0.415 }, label: { x: 0.405, y: 0.12 }, side: "top" },
+    "button-9": { dot: { x: 0.465, y: 0.305 }, label: { x: 0.96, y: 0.24 }, side: "right" },
+    "button-4": { dot: { x: 0.6, y: 0.456 }, label: { x: 0.96, y: 0.44 }, side: "right" },
+    "button-6": { dot: { x: 0.495, y: 0.476 }, label: { x: 0.96, y: 0.62 }, side: "right" },
+  },
+};
 
-/** The measured layout for the first of `productIds` that has one. */
-export function renderLayoutFor(productIds: number[]): RenderLayout | null {
-  return RENDER_LAYOUTS.find((l) => l.productIds.some((id) => productIds.includes(id))) ?? null;
+/**
+ * MX Master 4, top view (`mx-master-4-graphite-top-angle-gallery-1.png`,
+ * 1200 x 1037). Uses HID++ 0x1B04 CIDs: 0052 Middle, 0053 Back, 0056 Forward,
+ * 00c3 Gesture, 00c4 SmartShift/Mode-Shift, 01a0 Haptic/Actions Ring.
+ */
+const MX_MASTER_4_TOP: RenderLayout = {
+  productIds: [0xb042],
+  view: "front",
+  aspect: 1200 / 1037,
+  spots: {
+    "cid-00c3": { dot: { x: 0.365, y: 0.415 }, label: { x: 0.2, y: 0.32 }, side: "left" },
+    "cid-0056": { dot: { x: 0.368, y: 0.478 }, label: { x: 0.2, y: 0.44 }, side: "left" },
+    "cid-0053": { dot: { x: 0.368, y: 0.54 }, label: { x: 0.2, y: 0.56 }, side: "left" },
+    "cid-01a0": { dot: { x: 0.315, y: 0.625 }, label: { x: 0.2, y: 0.68 }, side: "left" },
+    "cid-0052": { dot: { x: 0.525, y: 0.278 }, label: { x: 0.525, y: 0.02 }, side: "top" },
+    "cid-00c4": { dot: { x: 0.524, y: 0.438 }, label: { x: 0.76, y: 0.44 }, side: "right" },
+  },
+};
+
+/**
+ * MX Master 4, left-side profile (`mx-master-4-graphite-profile-angle-gallery-11.png`,
+ * 1200 x 1037). Highlights the three side pills (Gesture, Forward, Back), the
+ * Haptic/Actions Ring sense panel, and the main scroll wheel.
+ */
+const MX_MASTER_4_SIDE: RenderLayout = {
+  productIds: [0xb042],
+  view: "side",
+  aspect: 1200 / 1037,
+  spots: {
+    "cid-0052": { dot: { x: 0.288, y: 0.415 }, label: { x: 0.04, y: 0.26 }, side: "left" },
+    "cid-00c3": { dot: { x: 0.415, y: 0.491 }, label: { x: 0.04, y: 0.49 }, side: "left" },
+    "cid-01a0": { dot: { x: 0.495, y: 0.562 }, label: { x: 0.04, y: 0.7 }, side: "left" },
+    "cid-0056": { dot: { x: 0.502, y: 0.455 }, label: { x: 0.502, y: 0.14 }, side: "top" },
+    "cid-0053": { dot: { x: 0.578, y: 0.422 }, label: { x: 0.96, y: 0.36 }, side: "right" },
+  },
+};
+
+/**
+ * MX Keys S, top view (`mx-keys-s-keyboard-top-view-graphite-us.png`,
+ * 1200 x 600). Maps the 17 customizable HID++ 0x1B04 top-row keys:
+ * F1-F12 + Volume Up (00c7..00e9) and the 4 numpad-top keys (000a, 010a, 00ea, 006f).
+ */
+const MX_KEYS_S_TOP: RenderLayout = {
+  productIds: [0xb378],
+  view: "front",
+  aspect: 1200 / 600,
+  spots: {
+    // Left fan (F1–F8): upper half ordered right-to-left, lower half left-to-right to avoid crossings.
+    "cid-00e4": { dot: { x: 0.44, y: 0.342 }, label: { x: 0.06, y: -0.38 }, side: "left" },
+    "cid-011c": { dot: { x: 0.406, y: 0.342 }, label: { x: 0.06, y: -0.21 }, side: "left" },
+    "cid-0108": { dot: { x: 0.372, y: 0.342 }, label: { x: 0.06, y: -0.04 }, side: "left" },
+    "cid-0103": { dot: { x: 0.338, y: 0.342 }, label: { x: 0.06, y: 0.13 }, side: "left" },
+    "cid-00c7": { dot: { x: 0.201, y: 0.342 }, label: { x: 0.06, y: 0.46 }, side: "left" },
+    "cid-00c8": { dot: { x: 0.235, y: 0.342 }, label: { x: 0.06, y: 0.63 }, side: "left" },
+    "cid-00e2": { dot: { x: 0.269, y: 0.342 }, label: { x: 0.06, y: 0.8 }, side: "left" },
+    "cid-00e3": { dot: { x: 0.303, y: 0.342 }, label: { x: 0.06, y: 0.97 }, side: "left" },
+    // Right fan (F9–VolUp above, Calculator–Lock below).
+    "cid-00e5": { dot: { x: 0.474, y: 0.342 }, label: { x: 0.94, y: -0.46 }, side: "right" },
+    "cid-00e6": { dot: { x: 0.508, y: 0.342 }, label: { x: 0.94, y: -0.29 }, side: "right" },
+    "cid-00e7": { dot: { x: 0.542, y: 0.342 }, label: { x: 0.94, y: -0.12 }, side: "right" },
+    "cid-00e8": { dot: { x: 0.576, y: 0.342 }, label: { x: 0.94, y: 0.05 }, side: "right" },
+    "cid-00e9": { dot: { x: 0.61, y: 0.342 }, label: { x: 0.94, y: 0.22 }, side: "right" },
+    "cid-006f": { dot: { x: 0.86, y: 0.342 }, label: { x: 0.94, y: 0.48 }, side: "right" },
+    "cid-00ea": { dot: { x: 0.826, y: 0.342 }, label: { x: 0.94, y: 0.65 }, side: "right" },
+    "cid-010a": { dot: { x: 0.792, y: 0.342 }, label: { x: 0.94, y: 0.82 }, side: "right" },
+    "cid-000a": { dot: { x: 0.758, y: 0.342 }, label: { x: 0.94, y: 0.99 }, side: "right" },
+  },
+};
+
+const RENDER_LAYOUTS: RenderLayout[] = [
+  G502X_PLUS_TOP,
+  G502X_PLUS_SIDE,
+  MX_MASTER_4_TOP,
+  MX_MASTER_4_SIDE,
+  MX_KEYS_S_TOP,
+];
+
+/** The measured layout for the first of `productIds` matching `view` (default `"front"`). */
+export function renderLayoutFor(productIds: number[], view = "front"): RenderLayout | null {
+  return (
+    RENDER_LAYOUTS.find(
+      (l) => (l.view ?? "front") === view && l.productIds.some((id) => productIds.includes(id)),
+    ) ?? null
+  );
 }
 
 export const KEYBOARD_CONTROLS: Record<string, ControlSpot> = Object.fromEntries(
