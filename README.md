@@ -35,6 +35,7 @@
 > - **Bluetooth works**: devices connected straight over Bluetooth are found and shown as Bluetooth (tested with an MX Keys S).
 > - **Device pictures download on their own** from Logitech's site, no G HUB install needed.
 > - **One-command updates**: `logitech update` pulls, merges the original project, rebuilds and reinstalls.
+> - **Fast startup**: the device scan finishes in under 0.5 s and the window opens from cache while it runs.
 > - A fixed Arch package and a step-by-step [beginner guide](docs/GUIDE.md).
 
 OpenGHub talks to Logitech peripherals directly over **HID++ 2.0** through `hidraw`, the way G HUB does on Windows — so the things the device itself supports work exactly as they do there, and the things G HUB does in software are done here in userspace. Built with Tauri 2, Svelte 5 and Rust.
@@ -393,6 +394,27 @@ The cache can grow to a few GB. Deleting it is always safe; the next build is ju
 
 For a non-Arch source build, the build output is in `src-tauri/target` instead: `rm -rf ~/work/Logitech-G-Hub-linux-/src-tauri/target`.
 
+## Background daemon
+
+OpenGHub can also run headless, as a systemd **user** service. It scans your devices at
+login, writes settings and lighting to them, and keeps working with no window open —
+across closing the app and across reboots.
+
+```sh
+logitech daemon status      # is it running? (default action)
+logitech daemon enable      # start it now and at every login
+logitech daemon disable     # stop it and remove it from login
+logitech daemon start       # start without enabling
+logitech daemon stop        # stop without disabling
+logitech daemon restart
+```
+
+`logitech daemon` wraps `systemctl --user … openghub-daemon.service`. The unit lives in
+[`packaging/openghub-daemon.service`](packaging/openghub-daemon.service) and is installed
+by the Arch package to `/usr/lib/systemd/user/`: it waits for the desktop session and
+Bluetooth, restarts on failure, and runs `openghub --daemon` — the same app without a
+window. Read its log with `journalctl --user -u openghub-daemon`.
+
 ## Troubleshooting
 
 **No devices, or only demo devices.** Unplug and replug the device or its receiver. Wake wireless devices. Then check access with `ls -l /dev/hidraw*` (see [Check it worked](#one-time-setup-device-access)). Quit Solaar, Piper and `ratbagd` (`systemctl stop ratbagd`): they talk to the same device and get in the way.
@@ -433,11 +455,21 @@ More help: [beginner guide → Troubleshooting](docs/GUIDE.md#8-troubleshooting)
 - **Racing wheels** — G923 and its relatives: operating range, centering spring, sensitivity, pedal curves, RPM LEDs, centre calibration, and a userspace force-feedback driver so games get real FFB. TrueForce works under Proton. A *gamepad mode* makes the wheel show up as an Xbox controller for games without wheel support (Rocket League, say).
 - **Lua scripting** — G HUB's scripting API (`OnEvent`, `PressKey`, `OutputLogMessage`, …) per profile; scripts written for G HUB run unchanged.
 - **Firmware** — release notes and version checks from Logitech's own firmware packages, and updates over the standard HID++ DFU sequence.
+- **Fast startup** — the device scan finishes in under 0.5 s and the window opens from cache while the scan runs.
+- **Background daemon** — run headless as a systemd user service so devices stay configured across closing the app and reboots (see [Background daemon](#background-daemon)).
 - **Everything else** — tray menu, launch at startup, start minimised, low-battery mode, sleep timers, left-handed layout, on-board memory mode.
 
 ## Tested hardware
 
-Developed against a **G502 LIGHTSPEED** (mouse features, on-board memory, lighting, macros, scripting) and a **G923 Racing Wheel** (PS4/PC edition: force feedback, TrueForce, shifter, pedals, gamepad mode). Any other HID++ 2.0 device should work for the features it exposes — the app reads the device's own feature list and adapts. If yours doesn't, open an issue with the output of *Device settings → HID++ features*.
+Developed against:
+
+- **G502 LIGHTSPEED** — mouse features, on-board memory, lighting, macros, scripting.
+- **G502 X PLUS** (`0x4099`) — front and side renders, and on-board memory flash-sync when the app exits.
+- **MX Master 4** (`0xB042`, Bluetooth) — SmartShift, Hi-Res scroll and thumb wheel, haptics, Easy-Switch between hosts, remappable controls (`0x1B04`), front and side renders.
+- **MX Keys S** (`0xB378`, Bluetooth) — backlight with its 15-minute auto-off timeout (kept alive while the app runs), Fn-lock, Easy-Switch, remappable controls (`0x1B04`).
+- **G923 Racing Wheel** — PS4/PC edition: force feedback, TrueForce, shifter, pedals, gamepad mode.
+
+Any other HID++ 2.0 device should work for the features it exposes — the app reads the device's own feature list and adapts. If yours doesn't, open an issue with the output of *Device settings → HID++ features*.
 
 ## Games and Proton
 
@@ -451,6 +483,7 @@ Native games and anything through SDL see OpenGHub's virtual wheel with full for
 | Device renders, layouts, firmware packages, backups | `~/.local/share/openghub/` |
 | udev rule | `/usr/lib/udev/rules.d/70-openghub.rules` (installed by a package) or `/etc/udev/rules.d/70-openghub.rules` (installed from the app or by hand) |
 | Launch at startup | `~/.config/autostart/openghub.desktop` |
+| Background daemon unit | `/usr/lib/systemd/user/openghub-daemon.service` (installed by the Arch package) |
 
 ## Developing
 
