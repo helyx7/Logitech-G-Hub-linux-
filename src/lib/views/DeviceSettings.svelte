@@ -383,6 +383,54 @@
         <Icon name={device.capabilities.onboardMemory ? "check" : "close"} size={13} strokeWidth={2.2} />
         Onboard profiles <code>0x8100</code>
       </li>
+      {#if device.capabilities.reprogControls}
+        <li class="on">
+          <Icon name="check" size={13} strokeWidth={2.2} />
+          Remappable controls <code>0x1B04</code>
+        </li>
+      {/if}
+      {#if device.capabilities.backlight}
+        <li class="on">
+          <Icon name="check" size={13} strokeWidth={2.2} />
+          Backlight &amp; timeout <code>0x1982</code>
+        </li>
+      {/if}
+      {#if device.capabilities.fnInversion}
+        <li class="on">
+          <Icon name="check" size={13} strokeWidth={2.2} />
+          Fn-Lock <code>0x40A3</code>
+        </li>
+      {/if}
+      {#if device.capabilities.smartShift}
+        <li class="on">
+          <Icon name="check" size={13} strokeWidth={2.2} />
+          SmartShift wheel <code>0x2111</code>
+        </li>
+      {/if}
+      {#if device.capabilities.hiresWheel}
+        <li class="on">
+          <Icon name="check" size={13} strokeWidth={2.2} />
+          Hi-Res scrolling <code>0x2121</code>
+        </li>
+      {/if}
+      {#if device.capabilities.thumbWheel}
+        <li class="on">
+          <Icon name="check" size={13} strokeWidth={2.2} />
+          Thumb wheel <code>0x2150</code>
+        </li>
+      {/if}
+      {#if device.capabilities.haptic}
+        <li class="on">
+          <Icon name="check" size={13} strokeWidth={2.2} />
+          Haptic Sense <code>0x19B0</code>
+        </li>
+      {/if}
+      {#if device.capabilities.multiHost}
+        <li class="on">
+          <Icon name="check" size={13} strokeWidth={2.2} />
+          Easy-Switch hosts <code>0x1814 / 0x1815</code>
+        </li>
+      {/if}
     </ul>
   </section>
 

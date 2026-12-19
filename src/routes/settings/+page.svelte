@@ -332,13 +332,14 @@ KERNEL=="hidraw*", ATTRS{idVendor}=="046d", TAG+="uaccess"`;
     <h2 class="section-title">Device artwork</h2>
     <p class="lede">
       OpenGHub ships drawings rather than photos — Logitech's product renders are their
-      copyright, so none are bundled. Drop an image named after the product id into the
-      folder below and it replaces the drawing on that device's card.
+      copyright, so none are bundled. Run <code>logitech images</code> (or
+      <code>scripts/fetch-artwork.sh</code>) to automatically download verified official front
+      and side renders from Logitech's public CDN, or drop your own PNGs into the folder below.
     </p>
-    <pre>{artwork.dir || "…"}/&lt;product-id&gt;.png     e.g. c08d.png</pre>
+    <pre>{artwork.dir || "…"}/&lt;product-id&gt;.png        e.g. 4099.png, b042.png, b378.png
+{artwork.dir || "…"}/&lt;product-id&gt;-side.png   e.g. 4099-side.png, b042-side.png</pre>
     <p class="lede">
-      <code>scripts/fetch-artwork.sh</code> fills it in for the devices attached to this
-      machine. Currently {Object.keys(artwork.images).length} image(s) loaded.
+      Currently {Object.keys(artwork.images).length} image(s) loaded (front and side variants).
     </p>
     <button class="ghost" onclick={() => artwork.load()}>
       <Icon name="refresh" size={14} />

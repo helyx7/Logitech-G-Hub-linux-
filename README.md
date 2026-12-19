@@ -6,18 +6,27 @@
 
 <p align="center">
   Logitech G HUB for Linux — open source, native, no kernel module.<br>
-  DPI, polling rate, LIGHTSYNC, button assignments, macros, on-board profiles, racing wheels with force feedback, Lua scripting and firmware updates, in the interface you already know.
+  DPI, polling rate, LIGHTSYNC, button assignments, macros, on-board profiles, MX Master 4 (SmartShift &amp; haptics), MX Keys S (15-min backlight &amp; keep-awake), G502 X PLUS, racing wheels with force feedback, Lua scripting, firmware updates, fast startup, and a background persistence daemon.
 </p>
 
 <p align="center">
-  <a href="https://github.com/Slyvan25/OpenGHub/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/Slyvan25/OpenGHub?label=release"></a>
-  <a href="https://github.com/Slyvan25/OpenGHub/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Slyvan25/OpenGHub/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="https://github.com/helyx7/Logitech-G-Hub-linux-/commits/master"><img alt="Fork updated" src="https://img.shields.io/github/last-commit/helyx7/Logitech-G-Hub-linux-?label=fork%20updated"></a>
+  <a href="https://github.com/Slyvan25/OpenGHub/releases/latest"><img alt="Upstream" src="https://img.shields.io/github/v/release/Slyvan25/OpenGHub?label=upstream"></a>
+  <img alt="Platform" src="https://img.shields.io/badge/platform-Linux-lightgrey">
+  <img alt="Stack" src="https://img.shields.io/badge/stack-Tauri%202%20%C2%B7%20Svelte%205%20%C2%B7%20Rust-00a9e0">
+  <img alt="HID++ 2.0" src="https://img.shields.io/badge/HID%2B%2B%202.0-MX%20%26%20G%20Series-00c693">
   <a href="LICENSE"><img alt="MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
 </p>
 
 <p align="center">
   <img src="docs/screenshots/devices.png" width="860" alt="OpenGHub's device list">
 </p>
+
+| G502 X PLUS button callouts | MX Master 4 side profile & Actions Ring |
+| :---: | :---: |
+| <img src="docs/screenshots/assignments.png" width="420" alt="G502 X PLUS front button callouts"> | <img src="docs/screenshots/mx-master-4.png" width="420" alt="MX Master 4 side profile and Actions Ring"> |
+| **MX Keys S direct keycap mapping** | **MX Keys S Backlight & 15-min Keep-Awake** |
+| <img src="docs/screenshots/mx-keys-s.png" width="420" alt="MX Keys S keycap mapping"> | <img src="docs/screenshots/lighting.png" width="420" alt="MX Keys S Backlight and Power"> |
 
 ---
 
@@ -449,7 +458,9 @@ More help: [beginner guide → Troubleshooting](docs/GUIDE.md#8-troubleshooting)
 
 - **Devices** — every HID++ 2.0 device is discovered automatically, wired, over Bluetooth or behind a LIGHTSPEED / Unifying / Bolt receiver, with its battery, firmware and the exact renders and button/zone geometry G HUB uses (fetched from Logitech's public CDN at runtime, never bundled).
 - **Sensitivity** — DPI stages, default and shift stage, polling rate up to 8 kHz.
-- **Assignments** — drag commands, keys, system actions or macros onto any button, with G-Shift as a second layer and a guard that never leaves you without a primary click. Applied live through the button spy and written to the device's on-board memory so they survive without the app.
+- **Assignments** — drag commands, keys, system actions or macros onto any button with front/side mouse callouts and direct MX Keys S top-row keycap mapping, G-Shift as a second layer, and a guard that never leaves you without a primary click. Applied live (`0x8110` / `0x1B04`) and written to the device's on-board memory so they survive without the app.
+- **Backlight & Power** — dedicated MX Keys S workspace (`0x1982`) with brightness, mode selector, 15-min default backlight timeout, keep-awake timer to prevent 5-min sleep, and Fn-Lock (`0x40A3`).
+- **Scroll & Haptics** — MX Master 4 SmartShift (`0x2111`) ratchet/free-spin mode and threshold, Hi-Res smooth scrolling (`0x2121`), thumb wheel inversion (`0x2150`), and Haptic Sense feedback (`0x19B0`).
 - **Macros** — G HUB's three-step editor, written to on-board memory with a backup first.
 - **LIGHTSYNC** — per-zone fixed / breathing / colour cycle on the device, plus a screen sampler and an audio visualizer streamed from the app.
 - **Profiles** — per game, switched automatically when the game runs; rename, duplicate, disable; import your existing G HUB `settings.db`; share and install community profiles.
