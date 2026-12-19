@@ -728,6 +728,28 @@
     }),
   );
 
+  const keycapMode = $derived(renderLayout?.mode === "keycaps");
+  const activeKeyControl = $derived(
+    placed.find((c) => c.id === (hovered ?? selected)) ?? placed[0] ?? null,
+  );
+  const keycapChipControls = $derived.by(() => {
+    const boundOnes = placed.filter((c) => !!assignmentFor(c.id));
+    return boundOnes.length ? boundOnes : placed;
+  });
+
+  function elbowPoints(spot: ControlSpot): string {
+    const lx = spot.label.x * 100;
+    const ly = spot.label.y * 100;
+    const dx = spot.dot.x * 100;
+    const dy = spot.dot.y * 100;
+    if (spot.side === "top" || spot.side === "bottom") {
+      const elbowY = ly + (dy - ly) * 0.38;
+      return `${lx},${ly} ${lx},${elbowY} ${dx},${dy}`;
+    }
+    const elbowX = lx + (dx - lx) * 0.35;
+    return `${lx},${ly} ${elbowX},${ly} ${dx},${dy}`;
+  }
+
   // The render is `object-fit: contain`; markers are fractions of the image,
   // so the overlay is sized to the image's letterboxed rectangle, not the box.
   let boxW = $state(1);
@@ -736,9 +758,8 @@
     layoutView ? layoutView.width / layoutView.height : renderLayout ? renderLayout.aspect : 0.6,
   );
   const imgRect = $derived.by(() => {
-    // Leave room either side for labels: the image gets the middle 56%.
-    const availW = boxW * 0.56;
-    const availH = boxH * 0.92;
+    const availW = boxW * (keycapMode ? 0.92 : 0.52);
+    const availH = boxH * (keycapMode ? 0.66 : 0.76);
     let w: number, h: number;
     if (imgAspect > availW / Math.max(1, availH)) {
       w = availW;
@@ -932,71 +953,139 @@
   {/snippet}
 
   {#snippet stage()}
-    <div class="callouts" bind:clientWidth={boxW} bind:clientHeight={boxH}>
-      <!-- The image box: everything positional is a fraction of this. -->
-      <div
-        class="image-box"
-        style="left: {imgRect.left}px; top: {imgRect.top}px; width: {imgRect.w}px; height: {imgRect.h}px"
-      >
-        <DeviceArt
-          kind={device.kind}
-          productIds={artworkIds(device)}
-          variant={view}
-          class="render tight"
-        />
+    {#if keycapMode}
+      <div class="keycap-stage">
+        {#if activeKeyControl}
+          {@const activeBound = assignmentFor(activeKeyControl.id)}
+          <div class="keycap-bar">
+            <span class="keycap-bar-label">{activeKeyControl.label}</span>
+            <span class="keycap-bar-arrow">→</span>
+            <span class="keycap-bar-binding" class:bound={!!activeBound}>
+              {activeBound?.label ?? activeKeyControl.fallback}
+            </span>
+            <span class="keycap-bar-hint">Click a key or drag a command · Right-click to reset</span>
+          </div>
+        {/if}
 
-        <svg class="lines" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+        <div class="callouts" bind:clientWidth={boxW} bind:clientHeight={boxH}>
+          <div
+            class="image-box"
+            style="left: {imgRect.left}px; top: {imgRect.top}px; width: {imgRect.w}px; height: {imgRect.h}px"
+          >
+            <DeviceArt
+              kind={device.kind}
+              productIds={artworkIds(device)}
+              variant={view}
+              class="render tight"
+            />
+
+            {#each placed as control (control.id)}
+              {@const spot = spots[control.id]}
+              {@const bound = assignmentFor(control.id)}
+              <button
+                class="keycap-spot"
+                class:active={selected === control.id}
+                class:dragover={dragOver === control.id}
+                class:hovered={hovered === control.id}
+                class:bound={!!bound}
+                onpointerenter={() => (hovered = control.id)}
+                onpointerleave={() => (hovered = null)}
+                style="left: {spot.dot.x * 100}%; top: {spot.dot.y * 100}%"
+                aria-label={control.label}
+                title="{control.label}: {bound?.label ?? control.fallback} (right-click to reset)"
+                onclick={() => (selected = control.id)}
+                oncontextmenu={(e) => resetControl(e, control.id)}
+                data-control={control.id}
+              ></button>
+            {/each}
+          </div>
+        </div>
+
+        {#if keycapChipControls.length}
+          <div class="keycap-chips">
+            {#each keycapChipControls as control (control.id)}
+              {@const bound = assignmentFor(control.id)}
+              <button
+                class="chip"
+                class:active={selected === control.id}
+                class:dragover={dragOver === control.id}
+                onpointerenter={() => (hovered = control.id)}
+                onpointerleave={() => (hovered = null)}
+                onclick={() => (selected = control.id)}
+                oncontextmenu={(e) => resetControl(e, control.id)}
+                data-control={control.id}
+              >
+                {control.label}{#if bound}<strong> → {bound.label}</strong>{/if}
+              </button>
+            {/each}
+          </div>
+        {/if}
+      </div>
+    {:else}
+      <div class="callouts" bind:clientWidth={boxW} bind:clientHeight={boxH}>
+        <!-- The image box: everything positional is a fraction of this. -->
+        <div
+          class="image-box"
+          style="left: {imgRect.left}px; top: {imgRect.top}px; width: {imgRect.w}px; height: {imgRect.h}px"
+        >
+          <DeviceArt
+            kind={device.kind}
+            productIds={artworkIds(device)}
+            variant={view}
+            class="render tight"
+          />
+
+          <svg class="lines" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+            {#each placed as control (control.id)}
+              {@const spot = spots[control.id]}
+              <polyline
+                points={elbowPoints(spot)}
+                fill="none"
+                class:active={selected === control.id || hovered === control.id}
+              />
+            {/each}
+          </svg>
+
           {#each placed as control (control.id)}
             {@const spot = spots[control.id]}
-            <line
-              x1={spot.label.x * 100}
-              y1={spot.label.y * 100}
-              x2={spot.dot.x * 100}
-              y2={spot.dot.y * 100}
-              class:active={selected === control.id || hovered === control.id}
-            />
+            {@const bound = assignmentFor(control.id)}
+            <button
+              class="dot"
+              class:active={selected === control.id}
+              class:dragover={dragOver === control.id}
+              class:hovered={hovered === control.id}
+              onpointerenter={() => (hovered = control.id)}
+              onpointerleave={() => (hovered = null)}
+              style="left: {spot.dot.x * 100}%; top: {spot.dot.y * 100}%"
+              aria-label={control.label}
+              title="Right-click to restore the default"
+              onclick={() => (selected = control.id)}
+              oncontextmenu={(e) => resetControl(e, control.id)}
+              data-control={control.id}
+            ></button>
+
+            <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+            <div
+              class="callout {spot.side}"
+              class:active={selected === control.id}
+              class:dragover={dragOver === control.id}
+              class:hovered={hovered === control.id}
+              onpointerenter={() => (hovered = control.id)}
+              onpointerleave={() => (hovered = null)}
+              style="left: {spot.label.x * 100}%; top: {spot.label.y * 100}%"
+              onclick={() => (selected = control.id)}
+              oncontextmenu={(e) => resetControl(e, control.id)}
+              data-control={control.id}
+            >
+              <span class="callout-name">{control.label}</span>
+              <span class="callout-binding" class:bound={!!bound} title={control.label}>
+                {bound?.label ?? control.fallback}
+              </span>
+            </div>
           {/each}
-        </svg>
-
-        {#each placed as control (control.id)}
-          {@const spot = spots[control.id]}
-          {@const bound = assignmentFor(control.id)}
-          <button
-            class="dot"
-            class:active={selected === control.id}
-            class:dragover={dragOver === control.id}
-            class:hovered={hovered === control.id}
-            onpointerenter={() => (hovered = control.id)}
-            onpointerleave={() => (hovered = null)}
-            style="left: {spot.dot.x * 100}%; top: {spot.dot.y * 100}%"
-            aria-label={control.label}
-            title="Right-click to restore the default"
-            onclick={() => (selected = control.id)}
-            oncontextmenu={(e) => resetControl(e, control.id)}
-            data-control={control.id}
-          ></button>
-
-          <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-          <div
-            class="callout {spot.side}"
-            class:active={selected === control.id}
-            class:dragover={dragOver === control.id}
-            class:hovered={hovered === control.id}
-            onpointerenter={() => (hovered = control.id)}
-            onpointerleave={() => (hovered = null)}
-            style="left: {spot.label.x * 100}%; top: {spot.label.y * 100}%"
-            onclick={() => (selected = control.id)}
-            oncontextmenu={(e) => resetControl(e, control.id)}
-            data-control={control.id}
-          >
-            <span class="callout-binding" class:bound={!!bound} title={control.label}>
-              {bound?.label ?? control.fallback}
-            </span>
-          </div>
-        {/each}
+        </div>
       </div>
-
-    </div>
+    {/if}
   {/snippet}
 </DeviceWorkspace>
 
@@ -1373,8 +1462,108 @@
     color: var(--text);
   }
 
+  .keycap-stage {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    height: 100%;
+    min-height: 0;
+    padding: 4px 0 6px;
+  }
+
+  .keycap-bar {
+    flex: none;
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
+    padding: 9px 16px;
+    border-radius: var(--radius-pill);
+    background: rgba(18, 20, 26, 0.9);
+    border: 1px solid var(--line);
+    backdrop-filter: blur(8px);
+    font-size: 12.5px;
+  }
+
+  .keycap-bar-label {
+    font-weight: 700;
+    color: var(--text);
+  }
+
+  .keycap-bar-arrow {
+    color: var(--text-dimmer);
+  }
+
+  .keycap-bar-binding {
+    font-weight: 700;
+    color: var(--cyan);
+  }
+
+  .keycap-bar-binding.bound {
+    color: #f5b400;
+  }
+
+  .keycap-bar-hint {
+    font-size: 11px;
+    color: var(--text-dim);
+    border-left: 1px solid var(--line);
+    padding-left: 12px;
+  }
+
+  .keycap-spot {
+    position: absolute;
+    width: 3.1%;
+    height: 6.4%;
+    transform: translate(-50%, -50%);
+    border-radius: 6px;
+    border: 1.5px solid rgba(0, 169, 224, 0.55);
+    background: rgba(0, 169, 224, 0.12);
+    cursor: pointer;
+    z-index: 27;
+    transition: border-color 120ms var(--ease), background 120ms var(--ease), box-shadow 120ms var(--ease), transform 120ms var(--ease);
+  }
+
+  .keycap-spot:hover,
+  .keycap-spot.hovered {
+    border-color: var(--cyan);
+    background: rgba(0, 169, 224, 0.28);
+    box-shadow: 0 0 0 3px rgba(0, 169, 224, 0.22);
+    transform: translate(-50%, -50%) scale(1.08);
+  }
+
+  .keycap-spot.bound {
+    border-color: rgba(245, 180, 0, 0.85);
+    background: rgba(245, 180, 0, 0.2);
+  }
+
+  .keycap-spot.active {
+    border-color: #fff;
+    background: rgba(0, 169, 224, 0.42);
+    box-shadow: 0 0 0 3px rgba(0, 169, 224, 0.45), 0 0 16px rgba(0, 169, 224, 0.55);
+  }
+
+  .keycap-spot.dragover {
+    border-color: var(--cyan);
+    border-style: dashed;
+    background: rgba(0, 169, 224, 0.38);
+    transform: translate(-50%, -50%) scale(1.16);
+  }
+
+  .keycap-chips {
+    flex: none;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 6px;
+    max-width: 960px;
+    padding: 0 12px;
+  }
+
   .callouts {
     position: relative;
+    flex: 1;
     width: 100%;
     height: 100%;
     min-height: 0;
@@ -1399,45 +1588,50 @@
     z-index: 26;
   }
 
-  .lines line {
-    stroke: var(--line-strong);
-    stroke-width: 0.18;
+  .lines polyline {
+    stroke: rgba(255, 255, 255, 0.34);
+    stroke-width: 1.4;
+    stroke-linejoin: round;
+    stroke-linecap: round;
     vector-effect: non-scaling-stroke;
+    transition: stroke 120ms var(--ease), stroke-width 120ms var(--ease);
   }
 
-  .lines line {
-    transition: stroke 120ms var(--ease);
-  }
-
-  .lines line.active {
+  .lines polyline.active {
     stroke: var(--cyan);
+    stroke-width: 2;
   }
 
   .dot {
     position: absolute;
-    width: 13px;
-    height: 13px;
+    width: 12px;
+    height: 12px;
     transform: translate(-50%, -50%);
     border: 2px solid #fff;
     border-radius: 50%;
-    background: rgba(0, 0, 0, 0.35);
-    transition: transform 120ms var(--ease), border-color 120ms var(--ease);
+    background: rgba(12, 14, 18, 0.78);
+    box-shadow: 0 0 0 3px rgba(0, 0, 0, 0.35);
+    transition: transform 120ms var(--ease), border-color 120ms var(--ease), box-shadow 120ms var(--ease), background 120ms var(--ease);
     z-index: 27;
   }
 
   .dot.hovered,
   .dot:hover {
-    transform: translate(-50%, -50%) scale(1.25);
+    border-color: var(--cyan);
+    box-shadow: 0 0 0 5px rgba(0, 169, 224, 0.28);
+    transform: translate(-50%, -50%) scale(1.22);
   }
 
   .dot.active {
     border-color: var(--cyan);
     background: var(--cyan);
+    box-shadow: 0 0 0 5px rgba(0, 169, 224, 0.32), 0 0 12px rgba(0, 169, 224, 0.6);
   }
 
   .dot.dragover {
     border-color: var(--cyan);
-    transform: translate(-50%, -50%) scale(1.5);
+    box-shadow: 0 0 0 6px rgba(0, 169, 224, 0.4);
+    transform: translate(-50%, -50%) scale(1.4);
   }
 
   .callout {
@@ -1445,11 +1639,15 @@
     display: flex;
     flex-direction: column;
     gap: 1px;
-    max-width: 180px;
-    padding: 3px 6px;
-    border-radius: var(--radius-sm);
-    border: 1px solid transparent;
+    max-width: 175px;
+    padding: 5px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    background: rgba(18, 20, 26, 0.88);
+    backdrop-filter: blur(8px);
     cursor: pointer;
+    z-index: 28;
+    transition: border-color 120ms var(--ease), background 120ms var(--ease), box-shadow 120ms var(--ease);
   }
 
   /* The anchor is where the leader line ends; the label grows away from the
@@ -1463,31 +1661,49 @@
   .callout.right {
     transform: translate(0, -50%);
     text-align: left;
+    align-items: flex-start;
   }
 
   .callout.top {
+    transform: translate(-50%, -100%);
+    text-align: center;
+    align-items: center;
+  }
+
+  .callout.bottom {
     transform: translate(-50%, 0);
     text-align: center;
+    align-items: center;
   }
 
   .callout.hovered {
     border-color: var(--line-strong);
-    background: rgba(255, 255, 255, 0.06);
+    background: rgba(28, 31, 40, 0.94);
   }
 
   .callout.active {
     border-color: var(--cyan);
+    box-shadow: 0 0 0 2px rgba(0, 169, 224, 0.2);
   }
 
   .callout.dragover {
     border-color: var(--cyan);
     border-style: dashed;
-    background: rgba(0, 181, 226, 0.12);
+    background: rgba(0, 169, 224, 0.16);
+  }
+
+  .callout-name {
+    font-size: 9.5px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--text-dim);
+    white-space: nowrap;
   }
 
   /* G HUB prints the bound command as the label: white by default, yellow when changed. */
   .callout-binding {
-    font-size: 13px;
+    font-size: 12px;
     font-weight: 700;
     color: var(--text);
     white-space: nowrap;

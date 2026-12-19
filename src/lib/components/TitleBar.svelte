@@ -51,29 +51,6 @@
     pointer-events: none;
   }
 
-  .mark {
-    display: grid;
-    place-items: center;
-    width: 16px;
-    height: 16px;
-    border-radius: 3px;
-    background: var(--accent);
-    color: #fff;
-    font-family: var(--font);
-    font-size: 11px;
-    font-weight: 700;
-    line-height: 1;
-  }
-
-  .name {
-    font-family: var(--font);
-    font-size: 11px;
-    font-weight: 600;
-    letter-spacing: 0.14em;
-    text-transform: uppercase;
-    color: var(--text-dimmer);
-  }
-
   .controls {
     display: flex;
     height: 100%;

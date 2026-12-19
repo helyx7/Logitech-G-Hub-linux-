@@ -8,7 +8,7 @@
 import type { Config, DaemonStatus, Device, DeviceProfile, LightingRequest, ReprogControl } from "./types";
 
 const devices: Device[] = [
-  makeDevice("demo-g502", "G502 LIGHTSPEED", "mouse", 0x407f, {
+  makeDevice("demo-g502", "G502 X PLUS", "mouse", 0x4099, {
     connection: "receiver",
     battery: 74,
     dpi: { current: 1600, min: 100, max: 25600, step: 50 },
@@ -214,12 +214,18 @@ const reprog = (list: [number, string][]): ReprogControl[] =>
 
 const REPROG: Record<string, ReprogControl[]> = {
   "demo-mxmaster4": reprog([
-    [0x52, "Middle button"], [0x53, "Back"], [0x56, "Forward"], [0xc3, "Gesture button"],
+    [0x50, "Left click"], [0x51, "Right click"], [0x52, "Middle click"],
+    [0x53, "Back"], [0x56, "Forward"], [0xc3, "Gesture button"],
     [0xc4, "SmartShift"], [0x1a0, "Actions Ring"],
   ]),
   "demo-mxkeys": reprog([
-    [0xc7, "Screen brightness down"], [0xc8, "Screen brightness up"], [0x103, "Dictation"],
-    [0x108, "Emoji"], [0x10a, "Screenshot"], [0x11c, "Mute microphone"], [0x6f, "Lock screen"],
+    [0xc7, "Brightness Down"], [0xc8, "Brightness Up"],
+    [0xe2, "Backlight Down"], [0xe3, "Backlight Up"],
+    [0x103, "Dictation"], [0x108, "Emoji"], [0x11c, "Mute Mic"],
+    [0xe4, "Prev Track"], [0xe5, "Play/Pause"], [0xe6, "Next Track"],
+    [0xe7, "Mute"], [0xe8, "Vol Down"], [0xe9, "Vol Up"],
+    [0x0a, "Calculator"], [0x10a, "Screen Capture"],
+    [0xea, "Context Menu"], [0x6f, "Lock Screen"],
   ]),
 };
 

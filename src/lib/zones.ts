@@ -134,7 +134,7 @@ export function spotFor(
 export interface ControlSpot {
   dot: { x: number; y: number };
   label: { x: number; y: number };
-  side: "left" | "right" | "top";
+  side: "left" | "right" | "top" | "bottom";
 }
 
 export const MOUSE_CONTROLS: Record<string, ControlSpot> = {
@@ -158,13 +158,11 @@ export interface RenderLayout {
   productIds: number[];
   /** Render view variant (`"front"` when omitted, or `"side"`). */
   view?: string;
+  /** Rendering mode: callout leader lines (mice) or direct keycap hitboxes (keyboards). */
+  mode?: "callouts" | "keycaps";
   aspect: number;
   spots: Record<string, ControlSpot>;
 }
-
-/** Left/right label columns sit just beside the mouse, inside the render's margins. */
-const L = 0.25;
-const R = 0.75;
 
 /**
  * G502 X PLUS, top view (`g502-x-plus-top-angle-black-gallery-1.png`,
@@ -175,19 +173,20 @@ const R = 0.75;
 const G502X_PLUS_TOP: RenderLayout = {
   productIds: [0x4099, 0xc095],
   view: "front",
+  mode: "callouts",
   aspect: 1200 / 1037,
   spots: {
-    "button-1": { dot: { x: 0.435, y: 0.205 }, label: { x: L, y: 0.08 }, side: "left" },
-    "button-10": { dot: { x: 0.376, y: 0.258 }, label: { x: L, y: 0.19 }, side: "left" },
-    "button-7": { dot: { x: 0.474, y: 0.29 }, label: { x: L, y: 0.29 }, side: "left" },
-    "button-11": { dot: { x: 0.367, y: 0.322 }, label: { x: L, y: 0.39 }, side: "left" },
-    "button-6": { dot: { x: 0.342, y: 0.468 }, label: { x: L, y: 0.49 }, side: "left" },
-    "button-5": { dot: { x: 0.312, y: 0.51 }, label: { x: L, y: 0.59 }, side: "left" },
-    "button-4": { dot: { x: 0.354, y: 0.562 }, label: { x: L, y: 0.69 }, side: "left" },
-    "button-3": { dot: { x: 0.525, y: 0.288 }, label: { x: 0.525, y: 0.02 }, side: "top" },
-    "button-2": { dot: { x: 0.615, y: 0.215 }, label: { x: R, y: 0.16 }, side: "right" },
-    "button-8": { dot: { x: 0.576, y: 0.288 }, label: { x: R, y: 0.3 }, side: "right" },
-    "button-9": { dot: { x: 0.528, y: 0.472 }, label: { x: R, y: 0.47 }, side: "right" },
+    "button-1": { dot: { x: 0.435, y: 0.205 }, label: { x: -0.04, y: 0.12 }, side: "left" },
+    "button-10": { dot: { x: 0.376, y: 0.258 }, label: { x: -0.04, y: 0.25 }, side: "left" },
+    "button-7": { dot: { x: 0.473, y: 0.29 }, label: { x: -0.04, y: 0.38 }, side: "left" },
+    "button-11": { dot: { x: 0.367, y: 0.322 }, label: { x: -0.04, y: 0.51 }, side: "left" },
+    "button-6": { dot: { x: 0.342, y: 0.445 }, label: { x: -0.04, y: 0.64 }, side: "left" },
+    "button-5": { dot: { x: 0.312, y: 0.535 }, label: { x: -0.04, y: 0.77 }, side: "left" },
+    "button-4": { dot: { x: 0.354, y: 0.56 }, label: { x: -0.04, y: 0.9 }, side: "left" },
+    "button-3": { dot: { x: 0.525, y: 0.29 }, label: { x: 0.525, y: 0.02 }, side: "top" },
+    "button-2": { dot: { x: 0.605, y: 0.21 }, label: { x: 1.04, y: 0.18 }, side: "right" },
+    "button-8": { dot: { x: 0.577, y: 0.29 }, label: { x: 1.04, y: 0.36 }, side: "right" },
+    "button-9": { dot: { x: 0.528, y: 0.47 }, label: { x: 1.04, y: 0.56 }, side: "right" },
   },
 };
 
@@ -198,84 +197,86 @@ const G502X_PLUS_TOP: RenderLayout = {
 const G502X_PLUS_SIDE: RenderLayout = {
   productIds: [0x4099, 0xc095],
   view: "side",
+  mode: "callouts",
   aspect: 1200 / 1037,
   spots: {
-    "button-3": { dot: { x: 0.285, y: 0.358 }, label: { x: 0.04, y: 0.22 }, side: "left" },
-    "button-10": { dot: { x: 0.215, y: 0.465 }, label: { x: 0.04, y: 0.44 }, side: "left" },
-    "button-5": { dot: { x: 0.395, y: 0.59 }, label: { x: 0.04, y: 0.64 }, side: "left" },
-    "button-11": { dot: { x: 0.405, y: 0.415 }, label: { x: 0.405, y: 0.12 }, side: "top" },
-    "button-9": { dot: { x: 0.465, y: 0.305 }, label: { x: 0.96, y: 0.24 }, side: "right" },
-    "button-4": { dot: { x: 0.6, y: 0.456 }, label: { x: 0.96, y: 0.44 }, side: "right" },
-    "button-6": { dot: { x: 0.495, y: 0.476 }, label: { x: 0.96, y: 0.62 }, side: "right" },
+    "button-3": { dot: { x: 0.285, y: 0.365 }, label: { x: 0.22, y: 0.1 }, side: "top" },
+    "button-9": { dot: { x: 0.46, y: 0.305 }, label: { x: 0.52, y: 0.1 }, side: "top" },
+    "button-11": { dot: { x: 0.375, y: 0.415 }, label: { x: -0.04, y: 0.3 }, side: "left" },
+    "button-10": { dot: { x: 0.265, y: 0.445 }, label: { x: -0.04, y: 0.5 }, side: "left" },
+    "button-5": { dot: { x: 0.39, y: 0.59 }, label: { x: 0.26, y: 0.86 }, side: "bottom" },
+    "button-6": { dot: { x: 0.512, y: 0.47 }, label: { x: 0.54, y: 0.86 }, side: "bottom" },
+    "button-4": { dot: { x: 0.595, y: 0.455 }, label: { x: 0.8, y: 0.86 }, side: "bottom" },
   },
 };
 
 /**
  * MX Master 4, top view (`mx-master-4-graphite-top-angle-gallery-1.png`,
- * 1200 x 1037). Uses HID++ 0x1B04 CIDs: 0052 Middle, 0053 Back, 0056 Forward,
+ * 1200 x 1037). Uses HID++ 0x1B04 CIDs: 0050 Left, 0051 Right, 0052 Middle,
  * 00c3 Gesture, 00c4 SmartShift/Mode-Shift, 01a0 Haptic/Actions Ring.
  */
 const MX_MASTER_4_TOP: RenderLayout = {
   productIds: [0xb042],
   view: "front",
+  mode: "callouts",
   aspect: 1200 / 1037,
   spots: {
-    "cid-00c3": { dot: { x: 0.365, y: 0.415 }, label: { x: 0.2, y: 0.32 }, side: "left" },
-    "cid-0056": { dot: { x: 0.368, y: 0.478 }, label: { x: 0.2, y: 0.44 }, side: "left" },
-    "cid-0053": { dot: { x: 0.368, y: 0.54 }, label: { x: 0.2, y: 0.56 }, side: "left" },
-    "cid-01a0": { dot: { x: 0.315, y: 0.625 }, label: { x: 0.2, y: 0.68 }, side: "left" },
-    "cid-0052": { dot: { x: 0.525, y: 0.278 }, label: { x: 0.525, y: 0.02 }, side: "top" },
-    "cid-00c4": { dot: { x: 0.524, y: 0.438 }, label: { x: 0.76, y: 0.44 }, side: "right" },
+    "cid-0050": { dot: { x: 0.44, y: 0.22 }, label: { x: -0.04, y: 0.18 }, side: "left" },
+    "cid-00c3": { dot: { x: 0.378, y: 0.485 }, label: { x: -0.04, y: 0.42 }, side: "left" },
+    "cid-01a0": { dot: { x: 0.325, y: 0.575 }, label: { x: -0.04, y: 0.64 }, side: "left" },
+    "cid-0052": { dot: { x: 0.525, y: 0.275 }, label: { x: 0.525, y: 0.02 }, side: "top" },
+    "cid-0051": { dot: { x: 0.61, y: 0.23 }, label: { x: 1.04, y: 0.2 }, side: "right" },
+    "cid-00c4": { dot: { x: 0.524, y: 0.438 }, label: { x: 1.04, y: 0.46 }, side: "right" },
   },
 };
 
 /**
  * MX Master 4, left-side profile (`mx-master-4-graphite-profile-angle-gallery-11.png`,
- * 1200 x 1037). Highlights the three side pills (Gesture, Forward, Back), the
+ * 1200 x 1037). Highlights the side pills (Gesture, Forward, Back), the
  * Haptic/Actions Ring sense panel, and the main scroll wheel.
  */
 const MX_MASTER_4_SIDE: RenderLayout = {
   productIds: [0xb042],
   view: "side",
+  mode: "callouts",
   aspect: 1200 / 1037,
   spots: {
-    "cid-0052": { dot: { x: 0.288, y: 0.415 }, label: { x: 0.04, y: 0.26 }, side: "left" },
-    "cid-00c3": { dot: { x: 0.415, y: 0.491 }, label: { x: 0.04, y: 0.49 }, side: "left" },
-    "cid-01a0": { dot: { x: 0.495, y: 0.562 }, label: { x: 0.04, y: 0.7 }, side: "left" },
-    "cid-0056": { dot: { x: 0.502, y: 0.455 }, label: { x: 0.502, y: 0.14 }, side: "top" },
-    "cid-0053": { dot: { x: 0.578, y: 0.422 }, label: { x: 0.96, y: 0.36 }, side: "right" },
+    "cid-0052": { dot: { x: 0.29, y: 0.415 }, label: { x: 0.2, y: 0.12 }, side: "top" },
+    "cid-0056": { dot: { x: 0.502, y: 0.453 }, label: { x: 0.5, y: 0.12 }, side: "top" },
+    "cid-0053": { dot: { x: 0.576, y: 0.42 }, label: { x: 0.8, y: 0.12 }, side: "top" },
+    "cid-00c3": { dot: { x: 0.415, y: 0.49 }, label: { x: 0.28, y: 0.86 }, side: "bottom" },
+    "cid-01a0": { dot: { x: 0.495, y: 0.562 }, label: { x: 0.68, y: 0.86 }, side: "bottom" },
   },
 };
 
 /**
  * MX Keys S, top view (`mx-keys-s-keyboard-top-view-graphite-us.png`,
- * 1200 x 600). Maps the 17 customizable HID++ 0x1B04 top-row keys:
- * F1-F12 + Volume Up (00c7..00e9) and the 4 numpad-top keys (000a, 010a, 00ea, 006f).
+ * 1200 x 600). Maps the 17 customizable HID++ 0x1B04 top-row keys as direct
+ * keycap hitboxes (no leader lines).
  */
 const MX_KEYS_S_TOP: RenderLayout = {
   productIds: [0xb378],
   view: "front",
+  mode: "keycaps",
   aspect: 1200 / 600,
   spots: {
-    // Left fan (F1–F8): upper half ordered right-to-left, lower half left-to-right to avoid crossings.
-    "cid-00e4": { dot: { x: 0.44, y: 0.342 }, label: { x: 0.06, y: -0.38 }, side: "left" },
-    "cid-011c": { dot: { x: 0.406, y: 0.342 }, label: { x: 0.06, y: -0.21 }, side: "left" },
-    "cid-0108": { dot: { x: 0.372, y: 0.342 }, label: { x: 0.06, y: -0.04 }, side: "left" },
-    "cid-0103": { dot: { x: 0.338, y: 0.342 }, label: { x: 0.06, y: 0.13 }, side: "left" },
-    "cid-00c7": { dot: { x: 0.201, y: 0.342 }, label: { x: 0.06, y: 0.46 }, side: "left" },
-    "cid-00c8": { dot: { x: 0.235, y: 0.342 }, label: { x: 0.06, y: 0.63 }, side: "left" },
-    "cid-00e2": { dot: { x: 0.269, y: 0.342 }, label: { x: 0.06, y: 0.8 }, side: "left" },
-    "cid-00e3": { dot: { x: 0.303, y: 0.342 }, label: { x: 0.06, y: 0.97 }, side: "left" },
-    // Right fan (F9–VolUp above, Calculator–Lock below).
-    "cid-00e5": { dot: { x: 0.474, y: 0.342 }, label: { x: 0.94, y: -0.46 }, side: "right" },
-    "cid-00e6": { dot: { x: 0.508, y: 0.342 }, label: { x: 0.94, y: -0.29 }, side: "right" },
-    "cid-00e7": { dot: { x: 0.542, y: 0.342 }, label: { x: 0.94, y: -0.12 }, side: "right" },
-    "cid-00e8": { dot: { x: 0.576, y: 0.342 }, label: { x: 0.94, y: 0.05 }, side: "right" },
-    "cid-00e9": { dot: { x: 0.61, y: 0.342 }, label: { x: 0.94, y: 0.22 }, side: "right" },
-    "cid-006f": { dot: { x: 0.86, y: 0.342 }, label: { x: 0.94, y: 0.48 }, side: "right" },
-    "cid-00ea": { dot: { x: 0.826, y: 0.342 }, label: { x: 0.94, y: 0.65 }, side: "right" },
-    "cid-010a": { dot: { x: 0.792, y: 0.342 }, label: { x: 0.94, y: 0.82 }, side: "right" },
-    "cid-000a": { dot: { x: 0.758, y: 0.342 }, label: { x: 0.94, y: 0.99 }, side: "right" },
+    "cid-00c7": { dot: { x: 0.201, y: 0.34 }, label: { x: 0.201, y: 0.34 }, side: "top" },
+    "cid-00c8": { dot: { x: 0.235, y: 0.34 }, label: { x: 0.235, y: 0.34 }, side: "top" },
+    "cid-00e2": { dot: { x: 0.269, y: 0.34 }, label: { x: 0.269, y: 0.34 }, side: "top" },
+    "cid-00e3": { dot: { x: 0.303, y: 0.34 }, label: { x: 0.303, y: 0.34 }, side: "top" },
+    "cid-0103": { dot: { x: 0.337, y: 0.34 }, label: { x: 0.337, y: 0.34 }, side: "top" },
+    "cid-0108": { dot: { x: 0.371, y: 0.34 }, label: { x: 0.371, y: 0.34 }, side: "top" },
+    "cid-011c": { dot: { x: 0.405, y: 0.34 }, label: { x: 0.405, y: 0.34 }, side: "top" },
+    "cid-00e4": { dot: { x: 0.439, y: 0.34 }, label: { x: 0.439, y: 0.34 }, side: "top" },
+    "cid-00e5": { dot: { x: 0.473, y: 0.34 }, label: { x: 0.473, y: 0.34 }, side: "top" },
+    "cid-00e6": { dot: { x: 0.507, y: 0.34 }, label: { x: 0.507, y: 0.34 }, side: "top" },
+    "cid-00e7": { dot: { x: 0.541, y: 0.34 }, label: { x: 0.541, y: 0.34 }, side: "top" },
+    "cid-00e8": { dot: { x: 0.575, y: 0.34 }, label: { x: 0.575, y: 0.34 }, side: "top" },
+    "cid-00e9": { dot: { x: 0.609, y: 0.34 }, label: { x: 0.609, y: 0.34 }, side: "top" },
+    "cid-000a": { dot: { x: 0.758, y: 0.34 }, label: { x: 0.758, y: 0.34 }, side: "top" },
+    "cid-010a": { dot: { x: 0.792, y: 0.34 }, label: { x: 0.792, y: 0.34 }, side: "top" },
+    "cid-00ea": { dot: { x: 0.826, y: 0.34 }, label: { x: 0.826, y: 0.34 }, side: "top" },
+    "cid-006f": { dot: { x: 0.86, y: 0.34 }, label: { x: 0.86, y: 0.34 }, side: "top" },
   },
 };
 
