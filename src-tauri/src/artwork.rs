@@ -94,19 +94,36 @@ const CDN_TRANSFORM: &str = "w_1200,c_limit,q_auto,f_png";
 /// Smaller than this is not a product render (the CDN's blank image is 95 bytes).
 const MIN_RENDER_BYTES: usize = 2048;
 
-/// The CDN URL of the render for `product_id`, if the table lists it.
+/// The CDN URL of the front render for `product_id`, if the table lists it.
 pub fn web_url(product_id: u16) -> Option<String> {
+    web_url_variant(product_id, "front")
+}
+
+/// The CDN URL of a specific render `variant` (`"front"` or `"side"`) for
+/// `product_id`. Three-column table lines imply `"front"`.
+pub fn web_url_variant(product_id: u16, variant: &str) -> Option<String> {
+    web_url_in(WEB_SOURCES, product_id, variant)
+}
+
+fn web_url_in(table: &str, product_id: u16, variant: &str) -> Option<String> {
     let wanted = key(product_id);
-    WEB_SOURCES
+    table
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .filter_map(|l| {
             let mut cols = l.split('\t');
-            Some((cols.next()?, cols.next()?, cols.next()?))
+            let id = cols.next()?;
+            let site = cols.next()?;
+            let path = cols.next()?;
+            let col_variant = cols.next().unwrap_or("front");
+            if cols.next().is_some() || !matches!(col_variant, "front" | "side") {
+                return None;
+            }
+            Some((id, site, path, col_variant))
         })
-        .find(|(id, _, _)| id.eq_ignore_ascii_case(&wanted))
-        .and_then(|(_, site, path)| {
+        .find(|(id, _, _, v)| id.eq_ignore_ascii_case(&wanted) && *v == variant)
+        .and_then(|(_, site, path, _)| {
             let prefix = match site {
                 "g" => "https://resource.logitechg.com",
                 "l" => "https://resource.logitech.com",
@@ -121,14 +138,8 @@ fn is_png(bytes: &[u8]) -> bool {
     bytes.starts_with(b"\x89PNG\r\n\x1a\n")
 }
 
-/// Downloads the render for the first of `product_ids` the table lists and
-/// saves it as `<that id>.png`. Returns the id it saved, or `None` when the
-/// table has none of them.
-pub fn fetch_from_web(product_ids: &[u16]) -> Result<Option<u16>, String> {
-    let Some((pid, url)) = product_ids.iter().find_map(|p| web_url(*p).map(|u| (*p, u))) else {
-        return Ok(None);
-    };
-    let response = ureq::get(&url)
+fn download_png(url: &str, out: &std::path::Path) -> Result<(), String> {
+    let response = ureq::get(url)
         .timeout(std::time::Duration::from_secs(30))
         .call()
         .map_err(|e| format!("download of {url}: {e}"))?;
@@ -142,12 +153,39 @@ pub fn fetch_from_web(product_ids: &[u16]) -> Result<Option<u16>, String> {
     if !is_png(&bytes) || bytes.len() < MIN_RENDER_BYTES {
         return Err(format!("{url} did not return a product image"));
     }
-    let dir = ensure_dir().map_err(|e| e.to_string())?;
-    let out = dir.join(format!("{}.png", key(pid)));
-    let part = dir.join(format!("{}.png.part", key(pid)));
+    let part = out.with_extension("png.part");
     std::fs::write(&part, &bytes).map_err(|e| e.to_string())?;
-    std::fs::rename(&part, &out).map_err(|e| e.to_string())?;
-    Ok(Some(pid))
+    std::fs::rename(&part, out).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Downloads the render(s) for the first matching id in `product_ids`:
+/// `<pid>.png` for front and `<pid>-side.png` when a side variant is listed.
+/// Returns the saved id, or `None` when the table lists none of them.
+pub fn fetch_from_web(product_ids: &[u16]) -> Result<Option<u16>, String> {
+    let front = product_ids.iter().find_map(|p| web_url_variant(*p, "front").map(|u| (*p, u)));
+    let side = product_ids.iter().find_map(|p| web_url_variant(*p, "side").map(|u| (*p, u)));
+    if front.is_none() && side.is_none() {
+        return Ok(None);
+    }
+    let dir = ensure_dir().map_err(|e| e.to_string())?;
+    let mut saved = None;
+    if let Some((pid, url)) = front {
+        download_png(&url, &dir.join(format!("{}.png", key(pid))))?;
+        saved = Some(pid);
+    }
+    if let Some((pid, url)) = side {
+        let out = dir.join(format!("{}-side.png", key(pid)));
+        if let Err(e) = download_png(&url, &out) {
+            if saved.is_none() {
+                return Err(e);
+            }
+            log::warn!("side render {url} not fetched: {e}");
+        } else if saved.is_none() {
+            saved = Some(pid);
+        }
+    }
+    Ok(saved)
 }
 
 /// The key a zone mask must be filed under.
@@ -225,13 +263,39 @@ mod tests {
     }
 
     #[test]
+    fn web_table_supports_four_column_side_variants() {
+        assert_eq!(
+            web_url_variant(0x4099, "side").as_deref(),
+            Some("https://resource.logitechg.com/w_1200,c_limit,q_auto,f_png/content/dam/gaming/en/products/g502x-plus/2026-update/gallery/g502-x-plus-profile-angle-black-gallery-4.png")
+        );
+        assert_eq!(web_url_variant(0xc095, "side"), web_url_variant(0x4099, "side"));
+        assert_eq!(
+            web_url_variant(0xb042, "front").as_deref(),
+            Some("https://resource.logitech.com/w_1200,c_limit,q_auto,f_png/content/dam/logitech/en/products/mice/mx-master-4/gallery/mx-master-4-graphite-top-angle-gallery-1.png")
+        );
+        assert_eq!(
+            web_url_variant(0xb042, "side").as_deref(),
+            Some("https://resource.logitech.com/w_1200,c_limit,q_auto,f_png/content/dam/logitech/en/products/mice/mx-master-4/gallery/mx-master-4-graphite-profile-angle-gallery-11.png")
+        );
+        assert_eq!(web_url_variant(0xb378, "side"), None);
+        // Explicit 4th column "front" behaves identically to 3-column front.
+        let sample = "1234\tl\tmice/foo-front.png\tfront\n1234\tl\tmice/foo-side.png\tside\n";
+        assert!(web_url_in(sample, 0x1234, "front").unwrap().ends_with("foo-front.png"));
+        assert!(web_url_in(sample, 0x1234, "side").unwrap().ends_with("foo-side.png"));
+        assert_eq!(web_url_in(sample, 0x1234, "back"), None);
+    }
+
+    #[test]
     fn every_web_table_line_is_well_formed() {
         for line in WEB_SOURCES.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')) {
             let cols: Vec<&str> = line.split('\t').collect();
-            assert_eq!(cols.len(), 3, "{line:?}");
+            assert!(cols.len() == 3 || cols.len() == 4, "{line:?}");
             assert!(cols[0].len() == 4 && cols[0].chars().all(|c| c.is_ascii_hexdigit()), "{line:?}");
             assert!(cols[1] == "g" || cols[1] == "l", "{line:?}");
             assert!(cols[2].ends_with(".png"), "{line:?}");
+            if cols.len() == 4 {
+                assert!(cols[3] == "front" || cols[3] == "side", "{line:?}");
+            }
         }
     }
 
